@@ -66,3 +66,18 @@ def test_pool_listing_and_exclusion(wk):
     assert a not in now and b not in now
     items = wk.j("pool")[1]["items"]
     assert [x["id"] for x in items] == [a]
+
+
+def test_now_counts_exclude_pool_items(wk):
+    new(wk, "real work")
+    base = wk.j("now", "--json")[1]["counts"]
+    assert base["live"] == 1 and base.get("option", 0) == 0 and base["pool"] == 0
+    i = new(wk, "opt", "--option")
+    wk("park", i, "--until", "date:2099-01-01", "--caveats", "later")  # now shelved: still pool
+    new(wk, "another option", "--option")
+    counts = wk.j("now", "--json")[1]["counts"]
+    assert counts["live"] == 1  # options and shelved items are not live work
+    assert counts["pool"] == 2  # one shelved, one option
+    assert "option" not in counts and "shelved" not in counts
+    text = wk("now").out
+    assert "live 1" in text and "pool 2" in text
