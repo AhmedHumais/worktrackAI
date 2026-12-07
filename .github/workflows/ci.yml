@@ -1,0 +1,32 @@
+name: ci
+on:
+  push:
+  pull_request:
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        python: ["3.10", "3.13"]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python }}
+      - run: pip install pytest
+      - run: git config --global user.name ci && git config --global user.email ci@example.org
+      - run: python -m pytest -q
+        env:
+          WK_WRITER: ci
+  commit-messages:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: no AI attribution in commit messages
+        run: |
+          if git log --format=%B | grep -iE '^co-authored-by:|generated with'; then
+            echo "commit messages must not carry attribution lines" >&2; exit 1
+          fi

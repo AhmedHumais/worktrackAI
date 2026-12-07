@@ -96,6 +96,13 @@ wk close mp-7k2qf3 --reason done --proof trailer:main   # commit carrying 'Work:
 | `context` | budgeted context for an item, group:<g>, --topic or --path (no argument: the entry index) |
 | `mcp` | run the MCP server on stdio (the same commands as MCP tools and resources) |
 | `hooks` | agent hooks: run <event> (stdin JSON), install/uninstall --claude |
+| `brief` | agent brief for one item: its governing decisions first, then the budgeted context |
+| `sync` | fetch, merge (journal-aware) and push the store's repository; fails loudly if anything is unpushed |
+| `proofs` | check the commit proofs of done items against the integration target (patch-id, reverts); --apply records |
+| `branches` | branches no live item names; items whose branch is gone |
+| `trim` | safe cleanup (dry run; --apply clears branch/worktree of closed items whose branch is gone) |
+| `digest` | a short Markdown summary for a phone (--since, --out stdout, file:<path> or gh-issue:<n>) |
+| `mirror` | regenerate the configured mirror files (generated views kept as files); --add/--remove/--show/--force |
 
 Bare `wk` = `wk list`. Every command takes `--json`. Exit codes: 0 ok, 1 internal error, 2 usage, 3 not found,
 4 conflict (lock, claim, revision), 5 refused (a rule), 6 problems found (`check`, `fsck`).

@@ -2,7 +2,7 @@
 # Runs wk for the worktrack plugin: via uvx (pinned tag) if available, else a wk on PATH.
 # Named wk-run (not wk) so the plugin's bin/ on PATH never shadows a local wk.
 if command -v uvx >/dev/null 2>&1; then
-  exec uvx --from "git+https://github.com/AhmedHumais/worktrackAI@${WK_TAG:-v0.2.1}" wk "$@"
+  exec uvx --from "git+https://github.com/AhmedHumais/worktrackAI@${WK_TAG:-v0.3.0}" wk "$@"
 elif command -v wk >/dev/null 2>&1; then
   exec wk "$@"
 fi

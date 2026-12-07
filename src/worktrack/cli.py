@@ -1011,13 +1011,28 @@ def build_parser():
     return p
 
 
+def _parse(parser, argv):
+    """parse_args that also accepts an optional positional after options (`wk note <id> --section S "text"`):
+    before Python 3.12 argparse fills such a positional (empty) with the first one and rejects the later word."""
+    args, extra = parser.parse_known_args(argv)
+    if extra:
+        sub = next(a for a in parser._actions if isinstance(a, argparse._SubParsersAction)).choices.get(args.cmd)
+        for act in (sub._actions if sub else []):
+            if (extra and not act.option_strings and act.nargs == "?" and getattr(args, act.dest) == act.default
+                    and not extra[0].startswith("-") and (not act.choices or extra[0] in act.choices)):
+                setattr(args, act.dest, act.type(extra.pop(0)) if act.type else extra.pop(0))
+        if extra:
+            parser.error(f"unrecognized arguments: {' '.join(extra)}")
+    return args
+
+
 def main(argv=None):
     argv = list(sys.argv[1:] if argv is None else argv)
     as_json = "--json" in argv
     argv = [a for a in argv if a != "--json"] or ["list"]  # bare `wk` shows the worklist
     parser = build_parser()
     try:
-        args = parser.parse_args(argv)
+        args = _parse(parser, argv)
     except SystemExit as e:
         return USAGE if e.code not in (0, None) else OK
     args.json = as_json
