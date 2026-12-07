@@ -21,11 +21,11 @@ SECTIONS = ["Summary", "Close when", "Resume", "Log", "Links"]
 FREE_SECTIONS = ["Summary", "Resume", "Log", "Links"]
 LAYOUT = [
     ["state", "kind", "class", "rank", "rev", "hash"],
-    ["parent"],
-    ["claim", "since", "lease"],
-    ["branch"],
-    ["resurface"],
-    ["closed", "reason", "by", "proof"],
+    ["parent", "blocked-by"],
+    ["lane", "claim", "since", "active", "lease"],
+    ["worktree", "branch"],
+    ["resurface", "reason", "waits-on"],
+    ["closed", "by", "proof"],
     ["learned"],
     ["created", "updated", "resumed"],
 ]
@@ -160,7 +160,7 @@ class Card:
 
     # --- tiers -------------------------------------------------------------------
     def l0(self):
-        """One line, as in WORKS.md: state, id, title, kind and the claim or resurface trigger."""
+        """One line, as in WORKLIST.md: state, id, title, kind and the claim or resurface trigger."""
         f = self.fields
         s = f"- [{self.state}]  {self.id}  {clean(self.title)}{SEP}{f.get('kind', 'work')}"
         if f.get("claim"):

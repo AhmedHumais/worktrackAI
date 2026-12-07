@@ -10,7 +10,7 @@ import sys
 
 from . import __version__, checks, gitinfo, ids, journal
 from .card import CLOSED_STATES, LIVE_STATES, SEP, Card, clean
-from .store import Store, row_l0, short_group
+from .store import WORKLIST, Store, fmt_rank, rank_key, row_l0, short_group
 from .util import (CONFLICT, INTERNAL, NOT_FOUND, OK, PROBLEMS, REFUSED, USAGE, WkError, iso, now, one_line,
                    parse_duration, parse_ts, tokens)
 
@@ -259,16 +259,17 @@ def cmd_now(args):
     due = [r for r in live.values() if r["state"] in ("parked", "blocked") and r["resurface"]
            and trigger_due(rows, r["resurface"], t)]
     opn = sorted((r for r in live.values() if r["state"] == "open"), key=lambda r: (r["group"], r["rank"]))
-    works_lines = len((st.root / "WORKS.md").read_text(encoding="utf-8").split("\n"))
+    wl = st.root / WORKLIST
+    worklist_lines = len(wl.read_text(encoding="utf-8").split("\n")) if wl.exists() else 0
     warnings = []
-    if works_lines > st.cfg["budgets"]["works_lines"]:
-        warnings.append(f"WORKS.md has {works_lines} lines (budget {st.cfg['budgets']['works_lines']}): "
+    if worklist_lines > st.cfg["budgets"]["worklist_lines"]:
+        warnings.append(f"WORKLIST.md has {worklist_lines} lines (budget {st.cfg['budgets']['worklist_lines']}): "
                         "finish or park work before starting more")
         parked = sorted((r for r in live.values() if r["state"] == "parked"), key=lambda r: r["updated"])
         due = due + [r for r in parked if r not in due][:5]
     counts = {s: sum(1 for r in live.values() if r["state"] == s) for s in LIVE_STATES}
     counts["live"] = len(live)
-    counts["works_lines"] = works_lines
+    counts["worklist_lines"] = worklist_lines
     out = [f"# NOW · {st.cfg['project']['name']} · {iso(t)}"] + [f"! {w}" for w in warnings]
 
     def block(title, items, extra=None):
@@ -294,6 +295,10 @@ def cmd_claim(args):
     st = Store.discover()
     agent = clean(args.as_ or st.agent)
     who = f"{agent}@{st.writer}"
+    rows = st.all_rows()
+    wt = gitinfo.toplevel(st.cwd) or ""
+    br = gitinfo.branch(st.cwd)
+    br = br if br and gitinfo.ref_exists(st.cwd, br) else ""  # an unborn branch (no commit yet) is not recorded
     lease = parse_duration(args.lease) if args.lease else dt.timedelta(hours=st.cfg["claims"]["lease_hours"])
     out = {}
 
@@ -304,6 +309,23 @@ def cmd_claim(args):
         f = card.fields
         cur = f.get("claim")
         log = "claimed"
+        lane = clean(args.lane or f.get("lane") or os.environ.get("WK_LANE") or agent)
+        blockers = [b for b in f.get("blocked-by", "").replace(",", " ").split()
+                    if rows.get(b, {}).get("state") in LIVE_STATES]
+        if blockers:
+            raise WkError(f"{card.id} is blocked by {', '.join(blockers)}", code=REFUSED,
+                          fix=f"finish {blockers[0]} first (wk show {blockers[0]}), or pick another item: wk list")
+        others = [r for r in rows.values() if r["id"] != card.id and r["state"] == "active" and r["claim"]]
+        busy = [r for r in others if r["lane"] == lane]
+        if cur != who and len(busy) >= st.lane_limit(lane):
+            raise WkError(f"lane {lane} is at its WIP limit ({len(busy)}/{st.lane_limit(lane)}: "
+                          f"{', '.join(r['id'] for r in busy)})", code=REFUSED,
+                          fix=f"wk park {busy[0]['id']} --reason \"<why>\" --resume \"<next step>\" --until <trigger>   (then claim)")
+        same = [r for r in others if wt and r["worktree"] == wt and (r["branch"] or "") == (br or "")]
+        if same and cur != who:
+            raise WkError(f"git worktree {wt} ({br or '-'}) already has active item {same[0]['id']} "
+                          "(one active item = one worktree = one branch = one owner)", code=CONFLICT,
+                          fix=f"wk park {same[0]['id']} ... first, or work in another git worktree: git worktree add ../<dir> -b <branch>")
         if cur and cur != who:
             try:
                 expired = parse_ts(f.get("lease", "")) <= tx.t
@@ -325,15 +347,19 @@ def cmd_claim(args):
             out["displaced"] = {"agent": a, "writer": w, "since": f.get("since"), "lease": f.get("lease")}
             log = f"takeover from {cur}: {args.why}"
         f["claim"] = who
+        f["lane"] = lane
         if cur != who:
             f["since"] = iso(tx.t)
+        f["active"] = iso(tx.t)
         f["lease"] = iso(tx.t + lease)
-        b = gitinfo.branch(st.cwd)
-        if b and gitinfo.ref_exists(st.cwd, b):  # an unborn branch (no commit yet) is not recorded
-            f["branch"] = b
+        if wt:
+            f["worktree"] = wt
+        if br:
+            f["branch"] = br
         if card.state in ("open", "parked", "blocked", "review"):
             f["state"] = "active"
-        f.pop("resurface", None)
+        for k in ("resurface", "reason", "waits-on"):
+            f.pop(k, None)
         return tx.put(card, op="takeover" if out.get("displaced") else "claim", log=log,
                       event={"why": args.why} if args.why else None)
     c = card_write(st, args.id, "claim", fn)
@@ -364,13 +390,23 @@ def cmd_park(args):
                 not f.get("since") or (f.get("resumed") or "") >= f.get("since"))
             if not fresh:
                 raise WkError(f"{card.id}: parking needs a Resume written since the claim", code=REFUSED, fix=fix)
-        if not args.until:
+        if args.blocked_by:
+            for b in args.blocked_by:
+                st.group_of(b)
+            f["blocked-by"] = ",".join(args.blocked_by)
+        if not args.until and not args.blocked_by:
             raise WkError(f"{card.id}: parking needs a resurface trigger", code=REFUSED, fix=fix)
-        f["resurface"] = parse_trigger(st, card.id, args.until)
-        f["state"] = "blocked" if args.blocked else "parked"
-        for k in ("claim", "since", "lease"):
+        if args.until:
+            f["resurface"] = parse_trigger(st, card.id, args.until)
+        else:
+            f["resurface"] = "after:" + args.blocked_by[0]
+        if args.reason:
+            f["reason"] = one_line(args.reason, 120)
+        f["state"] = "blocked" if (args.blocked or args.blocked_by) else "parked"
+        for k in ("claim", "since", "lease", "active"):
             f.pop(k, None)
-        return tx.put(card, op="park", log=f"{f['state']} until {f['resurface']}" + (f"; {args.why}" if args.why else ""))
+        why = args.reason or args.why
+        return tx.put(card, op="park", log=f"{f['state']} until {f['resurface']}" + (f"; {why}" if why else ""))
     c = card_write(st, args.id, "park", fn)
     emit(args, {"id": c.id, "state": c.state, "resurface": c.fields["resurface"], "rev": c.rev},
          f"{c.id} {c.state} until {c.fields['resurface']}")
@@ -411,7 +447,7 @@ def cmd_close(args):
             f["by"] = args.by
         if args.learned:
             f["learned"] = one_line(args.learned, 200)
-        for k in ("claim", "since", "lease", "resurface"):
+        for k in ("claim", "since", "lease", "resurface", "active", "reason", "waits-on"):
             f.pop(k, None)
         return tx.put(card, op="close", log=f"{args.reason}" + (f": {args.why}" if args.why else ""),
                       event={"why": args.why} if args.why else None)
@@ -562,6 +598,154 @@ def cmd_trailers(args):
     emit(args, {"commits": flat}, "\n".join(f"{x['id']}  {x['commit'][:12]}  {x['subject']}" for x in flat) or "(none)")
 
 
+def cmd_alloc(args):
+    """Lead: allocate an item to a lane (the lane's agent then claims it)."""
+    st = Store.discover()
+
+    def fn(tx, card):
+        if not card.live:
+            raise WkError(f"{card.id} is closed ({card.state})", code=REFUSED, fix=f"wk show {card.id}")
+        card.fields["lane"] = clean(args.lane)
+        return tx.put(card, op="alloc", log=f"allocated to lane {args.lane}")
+    c = card_write(st, args.id, "alloc", fn)
+    emit(args, {"id": c.id, "lane": c.fields["lane"], "rev": c.rev}, f"{c.id} -> lane {c.fields['lane']}")
+
+
+def cmd_reassign(args):
+    """Lead: move an item to another lane and release its claim; an explicit, journalled event."""
+    st = Store.discover()
+
+    def fn(tx, card):
+        f = card.fields
+        prev = f.get("claim", "")
+        f["lane"] = clean(args.lane)
+        for k in ("claim", "since", "lease", "active"):
+            f.pop(k, None)
+        if f.get("state") == "active":
+            f["state"] = "open"
+        return tx.put(card, op="reassign", log=f"reassigned to lane {args.lane}" + (f" from {prev}" if prev else "")
+                      + f": {args.why}", event={"why": args.why, "displaced": prev})
+    c = card_write(st, args.id, "reassign", fn)
+    emit(args, {"id": c.id, "lane": c.fields["lane"], "rev": c.rev}, f"{c.id} reassigned to lane {c.fields['lane']}")
+
+
+def cmd_order(args):
+    """Move an item in the queue: up, down, top, bottom, or --before/--after another item."""
+    if not (args.where or args.before or args.after):
+        raise WkError("where to?", code=USAGE, fix=f"wk order {args.id} up|down|top|bottom   (or --before/--after <id>)")
+    st = Store.discover()
+    rows = st.all_rows()
+    if args.id not in rows:
+        st.group_of(args.id)
+    queue = sorted((r for r in rows.values() if r["state"] == "open"), key=rank_key)
+    ids_ = [r["id"] for r in queue]
+    if args.id not in ids_:
+        raise WkError(f"{args.id} is not in the queue (state {rows[args.id]['state']})", code=REFUSED,
+                      fix="wk list   (only open items are queued)")
+    rest = [r for r in queue if r["id"] != args.id]
+    pos = ids_.index(args.id)
+    if args.where == "top":
+        i = 0
+    elif args.where == "bottom":
+        i = len(rest)
+    elif args.where == "up":
+        i = max(pos - 1, 0)
+    elif args.where == "down":
+        i = min(pos + 1, len(rest))
+    else:
+        other = args.before or args.after
+        if other not in [r["id"] for r in rest]:
+            raise WkError(f"{other} is not in the queue", code=NOT_FOUND, fix="wk list")
+        i = [r["id"] for r in rest].index(other) + (1 if args.after else 0)
+    lo = rank_key(rest[i - 1]) if i > 0 else None
+    hi = rank_key(rest[i]) if i < len(rest) else None
+    if lo is None and hi is None:
+        new = rank_key(rows[args.id])
+    elif lo is None:
+        new = hi - 1024 if hi >= 2048 else hi / 2
+    elif hi is None:
+        new = lo + 1024
+    else:
+        new = (lo + hi) / 2
+    key = fmt_rank(new)
+
+    def fn(tx, card):
+        old = card.fields.get("rank", "")
+        card.fields["rank"] = key
+        return tx.put(card, op="order", log=f"queue position {pos + 1} -> {i + 1}", event={"from_rank": old})
+    c = card_write(st, args.id, "order", fn)
+    emit(args, {"id": c.id, "rank": key, "position": i + 1}, f"{c.id} now at queue position {i + 1}")
+
+
+def cmd_submit(args):
+    """Put a finished branch into the integration queue (releases the lane's WIP slot)."""
+    st = Store.discover()
+
+    def fn(tx, card):
+        if not card.live:
+            raise WkError(f"{card.id} is closed ({card.state})", code=REFUSED, fix=f"wk show {card.id}")
+        f = card.fields
+        if not f.get("branch"):
+            b = gitinfo.branch(st.cwd)
+            if not b:
+                raise WkError(f"{card.id} has no branch", code=REFUSED, fix=f"run it from the item's git worktree")
+            f["branch"] = b
+        f["state"] = "review" if args.waits_on == "review" else "pending-merge"
+        if args.waits_on and args.waits_on != "none":
+            f["waits-on"] = args.waits_on
+        else:
+            f.pop("waits-on", None)
+        for k in ("claim", "since", "lease", "active"):
+            f.pop(k, None)
+        return tx.put(card, op="submit", log=f"submitted {f['branch']}" + (f", waits on {args.waits_on}" if args.waits_on else ""))
+    c = card_write(st, args.id, "submit", fn)
+    emit(args, {"id": c.id, "state": c.state, "branch": c.fields.get("branch"), "waits-on": c.fields.get("waits-on", "")},
+         f"{c.id} in the integration queue ({c.fields.get('branch')})")
+
+
+def cmd_list(args):
+    """The worklist (default view): ACTIVE by lane, QUEUE, BLOCKED / PARKED, INTEGRATION QUEUE."""
+    st = Store.discover()
+    rows = st.all_rows()
+    text = st.render_works(rows, lane=args.lane)
+    live = [r for r in rows.values() if r["state"] in LIVE_STATES and (not args.lane or r["lane"] == args.lane)]
+    data = {
+        "active": [_item(r) for r in sorted(live, key=rank_key) if r["state"] == "active"],
+        "queue": [_item(r) for r in sorted(live, key=rank_key) if r["state"] == "open"],
+        "parked": [_item(r) for r in sorted(live, key=rank_key) if r["state"] in ("parked", "blocked")],
+        "integration": [_item(r) for r in sorted(live, key=rank_key) if r["state"] in ("review", "pending-merge")],
+    }
+    emit(args, data, text)
+
+
+def cmd_lanes(args):
+    st = Store.discover()
+    rows = st.all_rows()
+    lanes = {}
+    for r in rows.values():
+        if r["state"] in LIVE_STATES and r["lane"]:
+            d = lanes.setdefault(r["lane"], {"lane": r["lane"], "active": [], "allocated": []})
+            (d["active"] if r["state"] == "active" else d["allocated"]).append(r["id"])
+    for d in lanes.values():
+        d["limit"] = st.lane_limit(d["lane"])
+        d["full"] = len(d["active"]) >= d["limit"]
+    out = sorted(lanes.values(), key=lambda d: d["lane"])
+    emit(args, {"lanes": out}, "\n".join(
+        f"{d['lane']}: {len(d['active'])}/{d['limit']}{' FULL' if d['full'] else ''} · active {' '.join(d['active']) or '-'}"
+        f" · allocated {' '.join(d['allocated']) or '-'}" for d in out) or "(no lanes)")
+
+
+def cmd_queue(args):
+    st = Store.discover()
+    rows = [r for r in st.all_rows().values() if r["state"] in ("review", "pending-merge")]
+    rows.sort(key=rank_key)
+    items = [{"order": n, "branch": r["branch"], "id": r["id"], "title": r["title"], "ready": not r["waits-on"],
+              "waits-on": r["waits-on"]} for n, r in enumerate(rows, 1)]
+    emit(args, {"items": items}, "\n".join(
+        f"{x['order']}. {x['branch'] or '-'} · {x['id']} · {x['title']} · ready {'yes' if x['ready'] else 'no'}"
+        + (f" · waits-on {x['waits-on']}" if x["waits-on"] else "") for x in items) or "(integration queue empty)")
+
+
 # --- parser -------------------------------------------------------------------------------
 def build_parser():
     p = argparse.ArgumentParser(prog="wk", description="Plain-text work tracking for parallel agent sessions.")
@@ -613,6 +797,7 @@ def build_parser():
     sp = add("claim", cmd_claim, "claim an item (one claim wins; takeover needs --takeover --why)")
     sp.add_argument("id")
     sp.add_argument("--as", dest="as_")
+    sp.add_argument("--lane", help="the lane (default: the allocated lane, WK_LANE, or the agent name)")
     sp.add_argument("--lease")
     sp.add_argument("--takeover", action="store_true")
     sp.add_argument("--force", action="store_true")
@@ -623,7 +808,9 @@ def build_parser():
     sp.add_argument("--resume")
     sp.add_argument("--until", help=TRIGGER_HELP)
     sp.add_argument("--blocked", action="store_true")
-    sp.add_argument("--why")
+    sp.add_argument("--blocked-by", nargs="+", help="ids this item waits for (implies blocked)")
+    sp.add_argument("--reason", help="why it is parked (shown in the worklist)")
+    sp.add_argument("--why", help=argparse.SUPPRESS)
     sp.add_argument("--if-rev", type=int)
 
     sp = add("close", cmd_close, "close an item: done (with proof), dropped, superseded or duplicate")
@@ -670,6 +857,31 @@ def build_parser():
     sp = add("fsck", cmd_fsck, "verify the store; --repair finishes interrupted writes and rebuilds from the journal")
     sp.add_argument("--repair", action="store_true")
 
+    sp = add("list", cmd_list, "the worklist: ACTIVE by lane, QUEUE, BLOCKED / PARKED, INTEGRATION QUEUE")
+    sp.add_argument("--lane")
+
+    add("lanes", cmd_lanes, "per-lane load against its WIP limit")
+    add("queue", cmd_queue, "the integration queue: finished branches waiting to merge")
+
+    sp = add("alloc", cmd_alloc, "(lead) allocate an item to a lane")
+    sp.add_argument("id")
+    sp.add_argument("--lane", required=True)
+
+    sp = add("reassign", cmd_reassign, "(lead) move an item to another lane, releasing its claim (journalled)")
+    sp.add_argument("id")
+    sp.add_argument("--lane", required=True)
+    sp.add_argument("--why", required=True)
+
+    sp = add("order", cmd_order, "move an item in the queue (journalled)")
+    sp.add_argument("id")
+    sp.add_argument("where", nargs="?", choices=["up", "down", "top", "bottom"])
+    sp.add_argument("--before")
+    sp.add_argument("--after")
+
+    sp = add("submit", cmd_submit, "put the item's branch into the integration queue")
+    sp.add_argument("id")
+    sp.add_argument("--waits-on", choices=["owner-word", "gate", "review", "none"])
+
     sp = add("trailers", cmd_trailers, "list commits carrying 'Work: <id>' trailers")
     sp.add_argument("ref", nargs="?", default="HEAD")
     sp.add_argument("--max", type=int, default=5000)
@@ -679,7 +891,7 @@ def build_parser():
 def main(argv=None):
     argv = list(sys.argv[1:] if argv is None else argv)
     as_json = "--json" in argv
-    argv = [a for a in argv if a != "--json"]
+    argv = [a for a in argv if a != "--json"] or ["list"]  # bare `wk` shows the worklist
     parser = build_parser()
     try:
         args = parser.parse_args(argv)

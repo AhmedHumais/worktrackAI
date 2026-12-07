@@ -14,10 +14,11 @@ DEFAULTS = {
         "registers": ["question", "limit", "fact", "decision", "standing"],
     },
     "budgets": {
-        "works_lines": 600, "group_cards": 40, "group_kb": 60, "card_tokens": 1500,
+        "worklist_lines": 600, "queue_lines": 100, "group_cards": 40, "group_kb": 60, "card_tokens": 1500,
         "summary_lines": 8, "resume_lines": 15, "log_entries": 10, "brief_tokens": 4000,
     },
     "claims": {"lease_hours": 2, "stale_hours": 4},
+    "lanes": {"default_wip": 1},
     "git": {"mode": "own", "autocommit": True},
 }
 
@@ -33,7 +34,8 @@ items = ["work", "bug", "finding", "epic", "goal", "chore"]
 registers = ["question", "limit", "fact", "decision", "standing"]   # live in registers/<kind>/<area>.md
 
 [budgets]
-works_lines = 600           # WORKS.md lines before `wk now` warns
+worklist_lines = 600        # WORKLIST.md lines before `wk now` warns
+queue_lines = 100           # QUEUE entries shown in WORKLIST.md
 group_cards = 40            # live cards per group file before a split is proposed
 group_kb = 60
 card_tokens = 1500          # one live card (tokens = characters / 4)
@@ -45,6 +47,9 @@ brief_tokens = 4000
 [claims]
 lease_hours = 2
 stale_hours = 4             # a claimed card with no event for this long is stale
+
+[lanes]
+default_wip = 1             # active items per lane; set a lane's own limit with: <lane> = N
 
 [git]
 mode = "{mode}"             # own: .works is its own repository; embedded: tracked by the code repository
@@ -100,6 +105,9 @@ def load(path):
     with open(path, encoding="utf-8") as f:
         user = loads(f.read())
     cfg = {k: dict(v) for k, v in DEFAULTS.items()}
+    b = user.get("budgets", {})
+    if "works_lines" in b and "worklist_lines" not in b:  # phase-1 name
+        b["worklist_lines"] = b.pop("works_lines")
     for k, v in user.items():
         if isinstance(v, dict):
             cfg.setdefault(k, {}).update(v)

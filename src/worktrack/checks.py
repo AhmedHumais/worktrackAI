@@ -6,8 +6,8 @@ import re
 from . import gitinfo, journal
 from .card import FREE_SECTIONS, LIVE_STATES, apply_event
 from .lock import is_stale, read_lock
-from .store import short_group
-from .util import parse_ts, tokens
+from .store import LEGACY_WORKLIST, WORKLIST, short_group
+from .util import iso, parse_ts, tokens
 
 
 def _p(code, cid, msg, fix, group=None):
@@ -31,7 +31,14 @@ def stale(st, rows, t, hours=None):
             if age > dt.timedelta(hours=hours):
                 out.append(_p("stale-claim", cid, f"claimed by {r['claim']}, no event for {age.total_seconds() / 3600:.0f} h",
                               f"wk resume {cid} --set \"<where it stands>\"   (or: wk park {cid} ...)", r.get("group")))
-        if r["state"] in ("parked", "blocked") and not r["resurface"]:
+        if r["claim"] and r.get("lease") and r["lease"] < iso(t):
+            out.append(_p("lease-expired", cid, f"the lease of {r['claim']} ended at {r['lease']} (STALE; never taken over silently)",
+                          f"wk claim {cid}   (the owner renews)  or: wk reassign {cid} --lane <lane> --why \"<reason>\"",
+                          r.get("group")))
+        if r["state"] == "active" and r.get("worktree") and not os.path.isdir(r["worktree"]):
+            out.append(_p("worktree-missing", cid, f"git worktree {r['worktree']} of this active item is gone",
+                          f"wk park {cid} --reason \"worktree gone\" --resume \"<...>\" --until <trigger>", r.get("group")))
+        if r["state"] in ("parked", "blocked") and not r["resurface"] and not r.get("blocked-by"):
             out.append(_p("parked-no-trigger", cid, "parked without a resurface trigger",
                           f"wk park {cid} --until date:YYYY-MM-DD|after:<id>|event:<text>", r.get("group")))
         b = r.get("branch")
@@ -87,14 +94,31 @@ def check(st, t, hours=None):
         for cid, r in st.idx_rows(g).items():
             r["group"] = key
             rows[cid] = r
-    works = st.root / "WORKS.md"
+    works = st.root / WORKLIST
     if works.exists():
         n = len(works.read_text(encoding="utf-8").split("\n"))
-        if n > b["works_lines"]:
-            problems.append(_p("budget-works", None, f"WORKS.md has {n} lines (budget {b['works_lines']})",
+        if n > b["worklist_lines"]:
+            problems.append(_p("budget-works", None, f"WORKLIST.md has {n} lines (budget {b['worklist_lines']})",
                                "finish, close or park work before starting more (wk now)"))
     problems += stale(st, rows, t, hours)
+    problems += orphan_worktrees(st, rows)
     return problems
+
+
+def orphan_worktrees(st, rows):
+    """A git worktree (checkout) of the code repository with no active item: one active item = one
+    git worktree = one branch = one owner."""
+    if not st.code_root:
+        return []
+    used = {os.path.realpath(r["worktree"]) for r in rows.values() if r["state"] == "active" and r.get("worktree")}
+    out = []
+    for w in gitinfo.worktrees(st.cwd)[1:]:  # the main checkout is exempt; linked worktrees are lanes
+        if os.path.realpath(w["path"]) == os.path.realpath(str(st.root)):
+            continue  # the store's own checkout
+        if os.path.realpath(w["path"]) not in used:
+            out.append(_p("orphan-worktree", None, f"git worktree {w['path']} ({w.get('branch', 'detached')}) has no active item",
+                          f"wk claim <id>   (from inside it)  or remove it: git worktree remove {w['path']}"))
+    return out
 
 
 def replay(st):
@@ -112,7 +136,7 @@ def replay(st):
 
 def fsck(st, repair=False):
     """Check (and with repair=True fix) locks, temp files, sentinels, .idx sidecars, journal replay,
-    structured hand edits and WORKS.md. Returns (problems, repaired)."""
+    structured hand edits and WORKLIST.md. Returns (problems, repaired)."""
     problems, repaired = [], []
     for p in list(st.root.rglob("*.lock")):
         info = read_lock(p)
@@ -152,9 +176,11 @@ def fsck(st, repair=False):
     for cid, (gk, card, _) in rp.items():
         if cid not in seen:
             problems.append(_p("card-missing", cid, f"{cid} is in the journal but in no group file", "wk fsck --repair", gk))
-    works = st.root / "WORKS.md"
+    if (st.root / LEGACY_WORKLIST).exists():
+        problems.append(_p("legacy-worklist", None, "WORKS.md is the old name of WORKLIST.md", "wk fsck --repair"))
+    works = st.root / WORKLIST
     if not works.exists() or works.read_text(encoding="utf-8") != st.render_works():
-        problems.append(_p("works-stale", None, "WORKS.md does not match the group files", "wk fsck --repair"))
+        problems.append(_p("works-stale", None, "WORKLIST.md does not match the group files", "wk fsck --repair"))
     if repair:
         repaired += _repair(st, sorted(set(keys) | rp_keys), rp)
         remaining, _ = fsck(st, repair=False)
@@ -185,7 +211,7 @@ def _repair(st, keys, rp):
         for cid in damaged:
             done.append(f"{cid}: edited by hand and not in the journal; left as is")
         for key in tx.groups:
-            tx.changed.add(key)  # rewrite every file, .idx and WORKS.md
-        done.append("rewrote group files, .idx sidecars and WORKS.md")
+            tx.changed.add(key)  # rewrite every file, .idx and WORKLIST.md
+        done.append("rewrote group files, .idx sidecars and WORKLIST.md")
         tx.events.append(tx._event(op="fsck", id=None, group=None, repaired=done))
     return done

@@ -67,7 +67,7 @@ def crash_point(name):
 
 def atomic_write(path, text, durable=True):
     """Write via a temp file in the same folder, fsync (durable files only), then rename over the target.
-    Derived files (.idx, WORKS.md, lock marks) skip the fsync: they are rebuilt by `wk fsck --repair`."""
+    Derived files (.idx, WORKLIST.md, lock marks) skip the fsync: they are rebuilt by `wk fsck --repair`."""
     path = str(path)
     d = os.path.dirname(path) or "."
     os.makedirs(d, exist_ok=True)

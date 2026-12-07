@@ -75,3 +75,23 @@ def trailers(cwd, ref="HEAD", key="Work", max_count=5000):
         if ids:
             res.append({"commit": h, "subject": subj, "ids": ids})
     return res
+
+
+def worktrees(cwd):
+    """[{"path", "branch"}] of every git worktree (checkout) of the repository at cwd."""
+    out = _git(cwd, "worktree", "list", "--porcelain")
+    if out is None:
+        return []
+    res, cur = [], {}
+    for line in out.splitlines() + [""]:
+        if not line:
+            if cur.get("path"):
+                res.append(cur)
+            cur = {}
+        elif line.startswith("worktree "):
+            cur["path"] = line[9:]
+        elif line.startswith("branch "):
+            cur["branch"] = line[7:].replace("refs/heads/", "", 1)
+        elif line == "bare":
+            cur["bare"] = True
+    return [w for w in res if not w.get("bare")]
