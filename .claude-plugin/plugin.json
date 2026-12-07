@@ -1,6 +1,6 @@
 {
   "name": "worktrack",
-  "version": "0.2.0",
+  "version": "0.2.1",
   "description": "Plain-text work tracker for parallel agent sessions: injects budgeted work context, keeps items current, checks them at the end of a turn.",
   "author": {"name": "AhmedHumais"},
   "repository": "https://github.com/AhmedHumais/worktrackAI",

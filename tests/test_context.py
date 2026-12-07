@@ -58,7 +58,7 @@ def test_priority_order(wk, world):
         return next(i for i, ln in enumerate(L) if pred(ln))
     ia = at(lambda s: s.startswith("## " + world["a"]))
     assert ia == 0 and any(ln.startswith("resume:") for ln in L)
-    order = [at(lambda s: "then fix it" in s), at(lambda s: s.startswith("close when")),
+    order = [at(lambda s: s.startswith("summary:")), at(lambda s: s.startswith("close-when:")), at(lambda s: "then fix it" in s),
              at(lambda s: s.startswith("- [") and world["b"] in s and "blocked-by" in s), at(lambda s: s.startswith("- [") and world["par"] in s and "parent" in s),
              at(lambda s: s.startswith("- ref src.txt:2")), at(lambda s: s.startswith("- [") and world["d"] in s and "informs" in s),
              at(lambda s: s.startswith("- [") and world["kid"] in s and "child" in s), at(lambda s: s.startswith("- evidence")),
@@ -153,3 +153,31 @@ def test_cli_modes_and_errors(wk, world):
     assert r.code == 0 and "Areas" in r.out
     assert wk("context", "nope-1").code != 0
     assert wk("context", world["a"], "--topic", "x").code != 0
+
+
+def test_item_shows_whole_summary_close_when_and_resume_first(wk, repo):
+    """An imported item carries its substance in a multi-line Summary: all of it comes right after the head."""
+    long = "\n".join(f"summary line {i} about the import mapping" for i in range(1, 6))
+    a = new(wk, "Truncated imported tit", "--group", "core/main", "--summary", long, "--when", "rows mapped")
+    assert wk("resume", a, "--set", "next: map the remaining rows").code == 0
+    for i in range(20):
+        new(wk, f"Sibling {i}", "--group", "core/main")
+    out = build(st_of(wk), a, budget=300)
+    text = "\n".join(out["lines"])
+    assert all(f"summary line {i} " in text for i in range(1, 6))
+    assert "close-when: 0/1 proven" in text and "next: map the remaining rows" in text
+    head = out["lines"].index("summary:")
+    assert head <= 2 and out["lines"].index("resume:") < next(i for i, ln in enumerate(out["lines"]) if "sibling" in ln
+                                                                 ) if any("sibling" in ln for ln in out["lines"]) else True
+    assert out["used"] <= 300
+
+
+def test_siblings_capped_nearest_by_rank_rest_behind_more(wk, repo):
+    ids = [new(wk, f"Item {i}", "--group", "core/main") for i in range(16)]
+    mid = ids[8]
+    out = build(st_of(wk), mid, budget=5000)
+    sib = [ln for ln in out["lines"] if " sibling " in ln]
+    assert len(sib) == 5
+    near = {ids[i] for i in (6, 7, 9, 10)}
+    assert sum(any(n in ln for ln in sib) for n in near) == 4
+    assert "more: wk ls --group core/main" in out["more"]

@@ -28,6 +28,7 @@ DEFAULTS = {
         "worklist_lines": 600, "queue_lines": 100, "group_cards": 40, "group_kb": 60, "card_tokens": 1500,
         "summary_lines": 8, "resume_lines": 15, "log_entries": 10, "brief_tokens": 4000,
         "section_lines": 12, "evidence_entries": 20, "tree_lines": 60, "index_lines": 150,
+        "context_siblings": 5,
     },
     "claims": {"lease_hours": 2, "stale_hours": 4},
     "lanes": {"default_wip": 1},
@@ -86,6 +87,7 @@ brief_tokens = 4000
 section_lines = 12          # every kind section except Evidence
 evidence_entries = 20       # Evidence keeps its last N lines; older ones stay in the journal
 tree_lines = 60             # wk tree output
+context_siblings = 5        # sibling lines in wk context <id> (nearest by rank; the rest behind more:)
 
 [claims]
 lease_hours = 2

@@ -110,15 +110,21 @@ def _item(st, pack, rows, cid):
     card = st.read_group(key).get(cid)
     ptr = f"more: wk show {cid} -l 2"
     seen = {cid}
-    a = []
-    for i, ln in enumerate(card.l1().rstrip("\n").split("\n")):
-        a.append(ln + (f" {card_link(rows[cid])}" if i == 0 else ""))
+    # a) the item: heading, state line, the whole Summary, close-when status, Resume, then the other structured
+    # lines. Imported items carry their substance in the Summary, so it comes before anything else.
+    struct = card.struct_lines()
+    a = [f"## {card.id} · {card.title} {card_link(rows[cid])}"] + struct[:1]
+    summary = card.sections.get("Summary", "").strip()
+    if summary:
+        a += ["summary:"] + summary.split("\n")
+    if card.when:
+        open_when = [w for w in card.when if not w[0]]
+        a.append(f"close-when: {len(card.when) - len(open_when)}/{len(card.when)} proven")
+        a += [f"- [ ] {w[1]}" for w in open_when]
     resume = card.sections.get("Resume", "").strip()
     if resume:
         a += ["resume:"] + resume.split("\n")
-    open_when = [w for w in card.when if not w[0]]
-    if open_when:
-        a += ["close when (open):"] + [f"- [ ] {w[1]}" for w in open_when]
+    a += struct[1:]
     pack.tier(a, ptr)
     pack.tier(_tier_b(st, rows, cid, seen), ptr)
     refs = [f"- ref {ref_text(r)}{SEP}{s}" + (f" -> #{na}" if na else "") for r, s, na in ref_status(st, card)]
@@ -129,9 +135,17 @@ def _item(st, pack, rows, cid):
     seen.update(r["id"] for r in kids)
     pack.tier([_l0(r, "child") for r in kids], f"more: wk ls --all --group {short_group(key)}")
     pack.tier(_tier_f(st, rows, cid, seen), f"more: wk evidence ls --target {cid}")
+    # g) siblings, lowest priority: the nearest few by rank ([budgets] context_siblings), the rest behind "more:"
     sib = sorted((r for r in rows.values() if r["group"] == key and _live(r) and r["id"] not in seen),
                  key=lambda r: (rank_key(r), r["id"]))
-    pack.tier([_l0(r, "sibling") for r in sib], f"more: wk ls --group {short_group(key)}")
+    ids = [r["id"] for r in sorted(rows.values(), key=lambda r: (rank_key(r), r["id"])) if r["group"] == key]
+    pos = ids.index(cid) if cid in ids else 0
+    sib.sort(key=lambda r: (abs(ids.index(r["id"]) - pos), rank_key(r), r["id"]))
+    cap = max(0, int(st.cfg["budgets"].get("context_siblings", 5)))
+    ptr = f"more: wk ls --group {short_group(key)}"
+    pack.tier([_l0(r, "sibling") for r in sib[:cap]], ptr)
+    if len(sib) > cap and ptr not in pack.more and tokens(pack.text(extra_more=[ptr])) <= pack.budget:
+        pack.more.append(ptr)
 
 
 def _group(st, pack, rows, g):
