@@ -5,8 +5,13 @@ parallel. Nothing is silently lost or overridden: every change is a journal even
 atomic and locked, a hand edit of structured data is refused, and parked work cannot be parked
 without a note on how to resume it.
 
-- **Plain files in git.** A `.works/` folder: one tracking file (`WORKS.md`, one line per live item),
-  group files of cards, registers for questions/limits/facts/decisions, and an append-only journal.
+- **Plain files in git.** A `.works/` folder holds the *work tree* (group files of cards, the full
+  hierarchy), registers for questions/limits/facts/decisions, an append-only journal, and the
+  *worklist* `WORKLIST.md`: the live slice only, in four bounded sections (ACTIVE by lane, QUEUE,
+  BLOCKED / PARKED, INTEGRATION QUEUE). Closed items leave it at once.
+- **Lanes.** Parallel streams, one per agent or session, each with a WIP limit. One active item =
+  one git worktree = one branch = one owner. A lead allocates (`wk alloc`), an agent claims with a
+  lease (`wk claim`); an expired lease shows as STALE and is never taken over silently.
 - **Cheap to read.** Reading tiers: a one-line item (~25 tokens), a card head (~150), a full card
   (<= 1.5k). Every result carries `file:start-end`, so agents read exact line ranges, never whole files.
 - **Safe with many writers.** Per-group lock files (O_EXCL, stale takeover is logged), write-ahead
@@ -32,16 +37,19 @@ cd my-project
 wk init --prefix mp                 # creates .works/ (its own git repo; auto-commits every write)
 wk new "Cache the config parse" -g perf/startup -s "Startup spends 40% parsing config." \
        -w "startup under 200 ms on the sample project"
-wk now                              # stale work first, then claims, review, resurfacing, open
-wk claim mp-7k2qf3                  # one claim wins; others get exit 4
+wk list                             # the worklist (also: bare `wk`); wk now = stale work first
+wk alloc mp-7k2qf3 --lane alpha     # lead: allocate to a lane (WIP limits in config.toml [lanes])
+wk claim mp-7k2qf3                  # from the lane's git worktree; one claim wins, others get exit 4
 wk note mp-7k2qf3 "parse is 160 ms of 410 ms"
 wk park mp-7k2qf3 --resume "Next: invalidate the cache on mtime in loader.load()" --until date:2026-02-01
 wk resume mp-7k2qf3                 # card + ancestors + recent events + live git state
 wk prove mp-7k2qf3 1 commit:abc1234
+wk submit mp-7k2qf3 --waits-on review                    # into the integration queue (wk queue)
 wk close mp-7k2qf3 --reason done --proof trailer:main   # commit carrying 'Work: mp-7k2qf3'
 ```
 
-Commands: `init new show resume ls now claim park close prove note mv split find check fsck trailers`.
+Commands: `init new show resume list lanes queue ls now alloc claim reassign order park submit
+close prove note mv split find check fsck trailers` (bare `wk` = `wk list`).
 Every command takes `--json`. Exit codes: 0 ok, 1 internal error, 2 usage, 3 not found,
 4 conflict (lock, claim, revision), 5 refused (a rule), 6 problems found (`check`, `fsck`).
 Every error prints the command that fixes it.
@@ -53,13 +61,18 @@ Paste this into your project's `AGENTS.md` (or `CLAUDE.md`):
 ```markdown
 ## Work tracking (wk)
 - All work items live in `.works/` and change only through `wk` (it locks, journals and commits).
-- Start of a session: `wk now`. Pick or continue an item; `wk claim <id>` before working on it.
+- Start of a session: `wk list --lane <your lane>` (or `wk now`). Continue your active item, or claim
+  the item allocated to your lane: `wk claim <id>` from your own git worktree (one active item = one
+  git worktree = one branch = one owner). A lane at its WIP limit cannot claim: park first.
 - Read the smallest tier: `wk show <id> -l 0|1|2`, `wk resume <id>` to continue an item,
-  `wk find "<text>"`, `wk ls --mine|--group G|--state S`. Never read WORKS.md, `journal/` or a whole
-  group file; when you need a card's text, read only the `file:start-end` range wk prints.
+  `wk find "<text>"`, `wk ls --mine|--group G|--state S`. Never read WORKLIST.md, `journal/` or a
+  whole group file; when you need a card's text, read only the `file:start-end` range wk prints.
+- Write only your own cards. The lead allocates (`wk alloc`), reorders (`wk order`) and reassigns
+  (`wk reassign --why`); never take over another agent's claim yourself.
 - While working: `wk note <id> "<finding>"`; keep the Resume current:
   `wk resume <id> --set "<where it stands; the next step; branch; commands>"`.
-- Stopping before done: `wk park <id> --resume "<...>" --until date:YYYY-MM-DD|after:<id>|event:<text>`.
+- Stopping before done: `wk park <id> --reason "<why>" --resume "<...>" --until date:YYYY-MM-DD|after:<id>|event:<text>`
+  (or `--blocked-by <id>`). Branch finished: `wk submit <id> --waits-on review|gate|owner-word`.
 - Done: `wk close <id> --reason done --proof commit:<sha>|trailer:<ref>|test:<file>|bench:<id>`.
   Free-text proof is `unverified:<text>` and shows as unverified. Prove each close-when criterion
   with `wk prove <id> <n> <proof>`. Other reasons: dropped (--why), superseded/duplicate (--by <id>).
