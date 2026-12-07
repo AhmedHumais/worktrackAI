@@ -140,6 +140,7 @@ Store discovery: `$WK_STORE`, else the nearest `.works/` at or above the working
 checkout's `.works/` when you run inside a linked git worktree, so every agent worktree shares one store. The
 session-start hook injects `wk context` of the item claimed in the session's worktree (else the item claimed by
 `WK_AGENT`, else the entry index); links in hook, MCP and `wk context` output resolve from the caller's directory.
+A slow command? `WK_TIMING=1 wk <command>` prints one stderr line: total time, lock waits, git calls and fsyncs.
 
 **Codex, Gemini CLI, Cursor** (no hooks; MCP server plus the AGENTS.md block above):
 

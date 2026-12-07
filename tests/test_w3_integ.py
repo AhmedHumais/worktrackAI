@@ -28,3 +28,11 @@ def test_patch_id_cache_is_incremental(repo):
     assert proofgit.Scan(str(repo), "main").pids() == p1
     open(cache, "w").write("{broken")
     assert proofgit.Scan(str(repo), "main").pids() == p1
+
+
+def test_timing_line(wk, monkeypatch):
+    monkeypatch.setenv("WK_TIMING", "1")
+    r = wk("new", "timed")
+    assert r.code == 0 and "wk timing:" in r.err and "fsync" in r.err and "lock" in r.err
+    import os
+    assert "_WK_TIMED" not in os.environ

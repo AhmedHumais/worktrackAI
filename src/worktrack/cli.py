@@ -1134,8 +1134,42 @@ def _parse(parser, argv):
     return args
 
 
+def _timed(fn, argv):
+    """WK_TIMING=1: one stderr line with where the time of this call went (total, lock waits, git, fsync)."""
+    import subprocess
+    import time
+    from . import lock
+    spent = {"git": [0.0, 0], "fsync": [0.0, 0], "lock": [0.0, 0]}
+
+    def wrap(f, k):
+        def g(*a, **kw):
+            t = time.monotonic()
+            try:
+                return f(*a, **kw)
+            finally:
+                spent[k][0] += time.monotonic() - t
+                spent[k][1] += 1
+        return g
+    saved = (subprocess.run, os.fsync, lock.GroupLock.acquire)
+    subprocess.run, os.fsync = wrap(subprocess.run, "git"), wrap(os.fsync, "fsync")
+    lock.GroupLock.acquire = wrap(lock.GroupLock.acquire, "lock")
+    t0 = time.monotonic()
+    try:
+        return fn(argv)
+    finally:
+        subprocess.run, os.fsync, lock.GroupLock.acquire = saved
+        sys.stderr.write(f"wk timing: {time.monotonic() - t0:.2f} s total; " + "; ".join(
+            f"{k} {v[0]:.2f} s in {v[1]}" for k, v in spent.items()) + "\n")
+
+
 def main(argv=None):
     argv = list(sys.argv[1:] if argv is None else argv)
+    if os.environ.get("WK_TIMING") and not os.environ.get("_WK_TIMED"):
+        os.environ["_WK_TIMED"] = "1"
+        try:
+            return _timed(main, argv)
+        finally:
+            os.environ.pop("_WK_TIMED", None)
     as_json = "--json" in argv
     argv = [a for a in argv if a != "--json"] or ["list"]  # bare `wk` shows the worklist
     if argv[0] == "--agent" and len(argv) > 1 or argv[0].startswith("--agent="):  # wk --agent <name> <cmd>: WK_AGENT
