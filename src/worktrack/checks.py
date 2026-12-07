@@ -106,6 +106,8 @@ def check(st, t, hours=None):
                                "finish, close or park work before starting more (wk now)"))
     problems += stale(st, rows, t, hours)
     problems += orphan_worktrees(st, rows)
+    from .commands import branches
+    problems += branches.stale_resume(st, rows, _p)
     return problems
 
 

@@ -5,7 +5,7 @@ cli.py keeps the phase-1 commands; new commands live here so parallel work touch
 import importlib
 
 NAMES = ["pool", "research", "scoring", "portfolio", "views", "importer", "archive", "links", "registry", "context",
-         "mcp", "hooks"]
+         "mcp", "hooks", "branches"]
 
 
 def modules():
