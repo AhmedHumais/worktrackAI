@@ -44,7 +44,8 @@ def staged_files():
 def given_files(paths):
     for p in paths:
         with open(p, encoding="utf-8", errors="replace") as f:
-            yield p, f.read()
+            # only the base name counts: the directory is local (a commit message lives under .git/)
+            yield os.path.basename(p), f.read()
 
 
 def main(argv):
