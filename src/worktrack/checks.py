@@ -308,8 +308,19 @@ def fsck(st, repair=False):
         from .commands.links import relocate_refs
         repaired += relocate_refs(st)
         remaining, _ = fsck(st, repair=False)
+        _rebuild_index(st)
         return remaining, repaired
+    _rebuild_index(st)
     return problems, repaired
+
+
+def _rebuild_index(st):
+    """Refresh the local `.index` cache; a cache failure never fails fsck."""
+    try:
+        from . import index
+        index.rebuild(st)
+    except Exception:
+        pass
 
 
 def _sha16(text):
