@@ -94,3 +94,55 @@ def test_index_is_not_a_group(wk):
     new(wk, "Work A", "--group", "core/cli")
     regen(wk)
     assert not any("INDEX" in k for k in Store.discover(str(wk.root)).group_keys())
+
+
+def _idx_file(wk, group):
+    return Store.discover(str(wk.root)).idx_path(group)
+
+
+def test_idx_rows_carry_series_etype_targets(wk):
+    t = new(wk, "latency work")
+    code, d = wk.j("measure", "p99", "--targets", t, "--series", "p99-trend", "--area", "perf", "--cmd", "bench")
+    assert code == 0
+    st = Store.discover(str(wk.root))
+    rows = st.all_rows()
+    row = rows[d["id"]]
+    assert row["series"] == "p99-trend"
+    assert row["targets"] == t
+    head, _ = st.read_idx(d["group"])
+    assert head is not None
+    assert "series\tetype\ttargets" in _idx_file(wk, d["group"]).read_text(encoding="utf-8").split("\n")[1]
+
+
+def test_old_column_idx_is_rebuilt(wk):
+    t = new(wk, "latency work")
+    code, d = wk.j("measure", "p99", "--targets", t, "--series", "p99-trend", "--area", "perf", "--cmd", "bench")
+    assert code == 0
+    p = _idx_file(wk, d["group"])
+    lines = p.read_text(encoding="utf-8").split("\n")
+    old = ["id", "start", "end", "rev", "state", "kind", "rank", "hash", "sechash", "parent", "claim", "lease",
+           "resurface", "closed", "updated", "since", "branch", "lane", "worktree", "blocked-by", "waits-on",
+           "active", "reason", "prev-worktree", "created", "parked", "mode", "value", "odds", "cost", "info",
+           "verdict", "confidence", "evidence", "review-due", "source", "archived", "next", "title"]
+    lines[1] = "\t".join(old)
+    lines = [ln.rsplit("\t", 3)[0] if i >= 2 and ln else ln for i, ln in enumerate(lines)]
+    p.write_text("\n".join(lines), encoding="utf-8")
+    st = Store.discover(str(wk.root))
+    assert st.read_idx(d["group"]) == (None, {})  # stale: not trusted
+    assert st.all_rows()[d["id"]]["series"] == "p99-trend"  # rebuilt from the group file
+    assert wk("fsck", "--repair").code == 0
+    assert "series\tetype\ttargets" in p.read_text(encoding="utf-8").split("\n")[1]
+    assert st.read_idx(d["group"])[0] is not None
+
+
+def test_hand_edited_index_is_reported_and_repaired(wk):
+    new(wk, "Work A")
+    idx = wk.store / "INDEX.md"
+    idx.write_text("# hand edited\n", encoding="utf-8")
+    r = wk("fsck", "--json")
+    assert r.code != 0
+    assert any(p["code"] == "index-stale" for p in r.json["problems"])
+    assert "wk fsck --repair" in r.out
+    assert wk("fsck", "--repair").code == 0
+    assert index(wk).startswith("# testproj\n")
+    assert wk("fsck").code == 0

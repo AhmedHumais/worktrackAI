@@ -25,7 +25,8 @@ STORE_DIR = ".works"
 IDX_COLS = ["id", "start", "end", "rev", "state", "kind", "rank", "hash", "sechash", "parent", "claim",
             "lease", "resurface", "closed", "updated", "since", "branch", "lane", "worktree", "blocked-by",
             "waits-on", "active", "reason", "prev-worktree", "created", "parked", "mode", "value", "odds", "cost",
-            "info", "verdict", "confidence", "evidence", "review-due", "source", "archived", "next", "title"]
+            "info", "verdict", "confidence", "evidence", "review-due", "source", "archived", "next", "title",
+            "series", "etype", "targets"]
 IDX_VERSION = "2"
 FORMAT = 2  # store format: config.toml [project] format; journal events "v"
 WORKLIST = "WORKLIST.md"
@@ -177,8 +178,9 @@ class Store:
             lines = self.idx_path(key).read_text(encoding="utf-8").split("\n")
         except FileNotFoundError:
             return None, {}
-        if not lines or lines[0].split()[:3] != ["#", "wk-idx", IDX_VERSION]:
-            return None, {}  # missing, foreign or an older version: rebuilt from the group file
+        if not lines or lines[0].split()[:3] != ["#", "wk-idx", IDX_VERSION] or len(lines) < 2 \
+                or lines[1] != "\t".join(IDX_COLS):
+            return None, {}  # missing, foreign, an older version or other columns: rebuilt from the group file
         head = dict(kv.split("=", 1) for kv in lines[0].split()[3:])
         rows = {}
         for ln in lines[2:]:  # line 1: header, line 2: column names
@@ -208,7 +210,8 @@ class Store:
                                                        "verdict", "confidence", "evidence", "review-due", "source",
                                                        "archived")},
                           "next": clean(c.sections.get("Resume", "").strip().split("\n")[0])[:160],
-                          "title": c.title}
+                          "series": f.get("series", ""), "etype": f.get("etype", ""),
+                          "targets": f.get("targets", ""), "title": c.title}
         return rows
 
     def write_idx(self, key, g, text):

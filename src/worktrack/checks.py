@@ -6,7 +6,7 @@ import re
 from . import config, gitinfo, journal
 from .card import FREE_SECTIONS, LIVE_STATES, RECORD_STATE, apply_event
 from .lock import is_stale, read_lock
-from .store import FORMAT, LEGACY_WORKLIST, WORKLIST, archive_card, archive_file, archive_rel, short_group
+from .store import FORMAT, INDEX, LEGACY_WORKLIST, WORKLIST, archive_card, archive_file, archive_rel, short_group
 from .util import atomic_write, iso, parse_ts, tokens
 
 
@@ -303,8 +303,15 @@ def fsck(st, repair=False):
     works = st.root / WORKLIST
     if not works.exists() or works.read_text(encoding="utf-8") != st.render_works():
         problems.append(_p("works-stale", None, "WORKLIST.md does not match the group files", "wk fsck --repair"))
+    index = st.root / INDEX
+    index_stale = not index.exists() or index.read_text(encoding="utf-8") != st.render_index()
+    if index_stale:
+        problems.append(_p("index-stale", None, "INDEX.md does not match the group files", "wk fsck --repair"))
     if repair:
         repaired += _repair(st, sorted(set(keys) | rp_keys), rp, arch)
+        if index_stale:
+            st.regen_works()
+            repaired.append("rewrote INDEX.md")
         from .commands.links import relocate_refs
         repaired += relocate_refs(st)
         remaining, _ = fsck(st, repair=False)
