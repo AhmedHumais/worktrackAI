@@ -64,7 +64,7 @@ def test_notification_gets_no_reply(mcp):
 def test_tools_list(mcp):
     tools = mcp.send("tools/list")["result"]["tools"]
     names = [t["name"] for t in tools]
-    assert sorted(names) == sorted("context list show claim note park close measure evidence new order".split())
+    assert sorted(names) == sorted("context list show claim release note park close measure evidence new order".split())
     for t in tools:
         s = t["inputSchema"]
         assert s["type"] == "object" and isinstance(s["properties"], dict) and t["description"]

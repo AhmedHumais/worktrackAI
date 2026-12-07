@@ -56,7 +56,8 @@ wk close mp-7k2qf3 --reason done --proof trailer:main   # commit carrying 'Work:
 | `resume` | the resume read (card, ancestors, events, git state), or --set/--append |
 | `ls` | list items (live by default) |
 | `now` | what needs attention: stale work first, then claims, review, resurfacing, open |
-| `claim` | claim an item (one claim wins; takeover needs --takeover --why) |
+| `claim` | claim an item (one claim wins; takeover needs --takeover --why); `--worktree <path>` claims for another git worktree, `--no-worktree --why` binds none (shared checkout, remote run) |
+| `release` | drop a claim without parking: back to open, Resume and lane kept (`--why`; another agent's running claim needs `--force`) |
 | `park` | park (or block) an item: needs a Resume and a resurface trigger |
 | `close` | close an item: done (with proof), dropped, superseded or duplicate |
 | `merged` | close a queued item as done once its branch is merged into the integration target |
@@ -127,6 +128,10 @@ prints; never grep or read .works files directly.
 
 Or without the plugin: `wk hooks install --claude` (project; add `--global` for all projects;
 `wk hooks uninstall --claude` removes only wk's entries) and `claude mcp add worktrack -- wk mcp`.
+It writes the project's settings at the code root, from any subfolder. With subagents, add `--agent-ids`: a
+PreToolUse hook then rewrites a plain `wk ...` call inside a subagent to `wk --agent <type>-<id> ...`, so each
+subagent claims in its own lane (Claude Code exposes the subagent's id only to hooks, not to its shell); without it,
+give every subagent its own `WK_AGENT=<name>` (or `wk --agent <name> <command>`).
 Use one of the two, not both, or every hook runs twice. The plugin runs `wk` through `uvx` pinned to a release
 tag (override with `WK_TAG`), or a `wk` on `PATH` when `uvx` is missing; its hooks do nothing in a project
 without `.works/`.
@@ -155,6 +160,8 @@ Paste this into your project's `AGENTS.md` (or `CLAUDE.md`):
 - Start of a session: `wk list --lane <your lane>` (or `wk now`). Continue your active item, or claim
   the item allocated to your lane: `wk claim <id>` from your own git worktree (one active item = one
   git worktree = one branch = one owner). A lane at its WIP limit cannot claim: park first.
+  Each agent (and each subagent) has its own name: `WK_AGENT=<name>` or `wk --agent <name> ...`.
+  Shared checkout or remote run: `wk claim <id> --no-worktree --why "<why>"`; drop a claim: `wk release <id> --why`.
 - Read the smallest tier: `wk show <id> -l 0|1|2`, `wk resume <id>` to continue an item,
   `wk find "<text>"`, `wk ls --mine|--group G|--state S`. Never read WORKLIST.md, `journal/` or a
   whole group file; when you need a card's text, read only the `file:start-end` range wk prints.

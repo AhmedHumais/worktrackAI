@@ -3,6 +3,7 @@ the hook's JSON answer; it is a silent no-op (no output, exit 0) without a store
 nothing applies. Also holds the AGENTS.md block that `wk init --agent-files` writes (same wording as the README)."""
 import json
 import os
+import re
 import sys
 from pathlib import Path
 
@@ -17,7 +18,27 @@ AGENT_TEXT = ("Work context is injected at session start; otherwise run `wk cont
               "Follow the links it prints; never grep or read .works files directly.")
 CMD_PREFIX = "wk hooks run "
 EVENTS = {"session-start": ("SessionStart", None), "post-tool": ("PostToolUse", "Read|Edit|Write"),
-          "stop": ("Stop", None)}
+          "stop": ("Stop", None), "pre-tool": ("PreToolUse", "Bash")}
+OPT_IN = {"pre-tool"}  # installed only with --agent-ids
+# a plain wk call: no shell operators, substitutions or redirections (anything else is left alone)
+_WK_RX = re.compile(r"^(\s*)(wk|wk-run)((?:\s+[^;&|`$<>()\n\\]*)?)$")
+
+
+def agent_name(payload):
+    """WK_AGENT for a hook fired inside a subagent: <agent_type>-<first 8 of agent_id>; None in the main session."""
+    aid = str(payload.get("agent_id") or "")
+    if not aid:
+        return None
+    kind = re.sub(r"[^A-Za-z0-9_.-]+", "-", str(payload.get("agent_type") or "agent")).strip("-") or "agent"
+    return f"{kind}-{re.sub(r'[^A-Za-z0-9]', '', aid)[:8]}"
+
+
+def tag_command(cmd, name):
+    """`wk <args>` -> `wk --agent <name> <args>` for a plain wk call that names no agent yet; else None."""
+    m = _WK_RX.match(cmd or "")
+    if not m or re.search(r"--(agent|as)\b|WK_AGENT", cmd):
+        return None
+    return f"{m.group(1)}{m.group(2)} --agent {name}{m.group(3)}"
 
 
 def agent_block():
@@ -72,6 +93,16 @@ def active_item(st, cwd):
 
 
 def _run(ev, payload):
+    if ev == "pre-tool":  # before any store lookup: it must stay cheap on every Bash call
+        name = agent_name(payload)
+        ti = payload.get("tool_input") or {}
+        new = name and payload.get("tool_name", "Bash") == "Bash" and tag_command(ti.get("command"), name)
+        if new:
+            sys.stdout.write(json.dumps({"hookSpecificOutput": {
+                "hookEventName": "PreToolUse", "permissionDecision": "allow",
+                "permissionDecisionReason": f"wk: names the subagent as {name}",
+                "updatedInput": {**ti, "command": new}}}))
+        return
     from . import context
     cwd = payload.get("cwd") or os.environ.get("CLAUDE_PROJECT_DIR") or os.getcwd()
     st = Store.discover(cwd)
@@ -92,7 +123,7 @@ def _run(ev, payload):
         from .. import checks
         from ..util import now
         mine = {r["id"] for r in st.all_rows().values() if r["claim"] == me(st)}
-        probs = [p for p in checks.check(st, now()) if p.get("id") in mine]
+        probs = [p for p in checks.check(st, now(), cheap=True) if p.get("id") in mine and p.get("level") != "info"]
         if probs:
             msg = f"{len(probs)} wk problems: " + "; ".join(f"{p['code']} {p['id']} ({p['fix']})" for p in probs[:5])
             sys.stdout.write(json.dumps({"systemMessage": msg}))
@@ -112,7 +143,17 @@ def cmd_run(args):
 
 # --- install ----------------------------------------------------------------------------
 def _settings_path(args):
-    return (Path.home() if args.glob else Path.cwd()) / ".claude" / "settings.json"
+    """User settings with --global; else the project's: the code root of the store (FORMAT 15.15), else the git
+    toplevel of the cwd, else the cwd (never a subfolder's own .claude/)."""
+    if args.glob:
+        return Path.home() / ".claude" / "settings.json"
+    base = None
+    try:
+        base = Store.discover().code_root
+    except WkError:
+        pass
+    base = base or gitinfo.toplevel(os.getcwd()) or os.getcwd()
+    return Path(base) / ".claude" / "settings.json"
 
 
 def _load(p):
@@ -143,6 +184,8 @@ def cmd_install(args):
     hooks = data.setdefault("hooks", {})
     added = []
     for ev, (name, matcher) in EVENTS.items():
+        if ev in OPT_IN and not args.agent_ids:
+            continue
         groups = hooks.setdefault(name, [])
         if any(_ours(h) for g in groups for h in g.get("hooks", [])):
             continue
@@ -193,4 +236,8 @@ def register(add):
         s = sub.add_parser(name, help=f"{name} the hooks in .claude/settings.json")
         s.add_argument("--claude", action="store_true")
         s.add_argument("--global", dest="glob", action="store_true", help="user settings (~/.claude/settings.json)")
+        if name == "install":
+            s.add_argument("--agent-ids", action="store_true",
+                           help="also a PreToolUse hook that names each subagent: a plain `wk ...` call inside a "
+                                "subagent becomes `wk --agent <type>-<id> ...` (and is allowed without a prompt)")
         s.set_defaults(hfn=fn)

@@ -705,3 +705,36 @@ Both keys are optional; a store without them behaves as before.
   (`wk mirror --show <path>`, then `wk mirror --force <path>`). A missing file is created.
   `wk mirror` regenerates all; `--add <path> "<view>"` and `--remove <path>` edit `config.toml` in place
   (comments kept). Mirrors never commit anything.
+
+### 15.16 Claims without a worktree, claims for another worktree, release, agent names
+
+Optional `config.toml` keys (a store without them behaves as before):
+
+```toml
+[claims]
+bind_worktree = true        # false: claims bind to no git worktree (shared checkouts, remote machines)
+unbound_kinds = ["idea", "hypothesis", "experiment", "question"]   # these kinds never bind (default: none)
+```
+
+- An unbound claim (`bind_worktree = false`, a kind in `unbound_kinds`, or `wk claim <id> --no-worktree`)
+  sets no `worktree`/`branch`; an earlier binding moves to `prev-worktree`. Where it was claimed
+  (`host:cwd`) is written in the claim's log line only. `--no-worktree` against a bound default needs
+  `--why` (in the event). The one-item-per-worktree rule and `worktree-missing` skip unbound items.
+  The WIP limit of the lane still applies.
+- `wk claim <id> --worktree <path>` binds the claim to the git worktree at `path` (a coordinator
+  claiming for an agent in another linked worktree). When the cwd's worktree is busy and the item
+  already has its own existing worktree, the fix line names it (`cd <it> && wk claim <id>`, or
+  `--worktree <it>`) instead of proposing a new worktree.
+- `wk release <id> --why T` (op `release`, event `why`, `from` = the old claim) removes `claim`,
+  `since`, `lease`, `active`, `worktree`, `branch` (the binding moves to `prev-worktree`); `active`
+  becomes `open`; `lane` and the Resume stay. Another agent's running lease needs `--force`.
+- Agent names: `--as`, else `WK_AGENT`, else the OS user. `wk --agent <name> <command>` sets
+  `WK_AGENT` for one call. A claim by `<os user>@<writer>` re-claimed by `<name>@<same writer>` is a
+  role change, not a takeover: no flag, `since` kept, log `role change: <old> -> <new>`, event
+  `role-from`. Between two named agents it stays a takeover. A WIP refusal of the default identity
+  (no `--as`, `--lane`, `WK_AGENT`, `WK_LANE`) says how to name a subagent.
+- Hook `pre-tool` (`wk hooks install --claude --agent-ids`, PreToolUse on Bash): inside a subagent
+  (hook input `agent_id`, `agent_type`), a plain `wk ...` call (no shell operators, substitutions or
+  redirections, and no `--agent`/`--as`/`WK_AGENT` yet) becomes `wk --agent <agent_type>-<first 8 of
+  agent_id> ...` and is allowed (`permissionDecision: allow`; deny and ask rules still apply).
+- The Stop hook runs `wk check` without the git proof check and ignores info-level problems.

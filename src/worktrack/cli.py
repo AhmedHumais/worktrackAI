@@ -1,11 +1,13 @@
 """The `wk` command line. Every command takes --json, exits with a fixed code (see util.py) and, on an
 error, prints the exact command that fixes it."""
 import argparse
+import getpass
 import datetime as dt
 import hashlib
 import json
 import os
 import re
+import socket
 import sys
 
 from . import __version__, checks, config, gitinfo, ids, journal
@@ -255,14 +257,43 @@ def cmd_now(args):
                 "counts": counts, **extra_json}, "\n".join(out[:60]))
 
 
+def _claim_place(st, args):
+    """(worktree, branch) a claim binds to: the git worktree of --worktree <path> or of the cwd."""
+    where = st.cwd
+    if args.worktree:
+        where = os.path.abspath(os.path.expanduser(args.worktree))
+        if not os.path.isdir(where) or not gitinfo.toplevel(where):
+            raise WkError(f"--worktree {args.worktree} is not a git worktree", code=USAGE,
+                          fix="git worktree list   (then: wk claim <id> --worktree <one of its paths>)")
+    wt = gitinfo.toplevel(where) or ""
+    br = gitinfo.branch(where)
+    br = br if br and gitinfo.ref_exists(where, br) else ""  # an unborn branch (no commit yet) is not recorded
+    return wt, br
+
+
+def _unbound(st, args, kind):
+    """A claim without a git worktree (FORMAT 15.16): --no-worktree, [claims] bind_worktree = false, or a kind in
+    [claims] unbound_kinds. Returns (unbound, override): override = --no-worktree against a bound default."""
+    c = st.cfg["claims"]
+    default = not c.get("bind_worktree", True) or kind in (c.get("unbound_kinds") or [])
+    if args.no_worktree and args.worktree:
+        raise WkError("--no-worktree and --worktree exclude each other", code=USAGE, fix="wk claim <id> --no-worktree --why \"<why>\"")
+    return (default or args.no_worktree), (args.no_worktree and not default)
+
+
+def _role_change(st, cur, who):
+    """The same writer moving from the default identity (no WK_AGENT: the OS user) to a named role is not a
+    takeover (FORMAT 15.16): the claim keeps its owner, only its name changes."""
+    a, _, w = (cur or "").partition("@")
+    return bool(cur) and cur != who and w == st.writer and a == clean(getpass.getuser())
+
+
 def cmd_claim(args):
     st = Store.discover()
     agent = clean(args.as_ or st.agent)
     who = f"{agent}@{st.writer}"
     rows = {}
-    wt = gitinfo.toplevel(st.cwd) or ""
-    br = gitinfo.branch(st.cwd)
-    br = br if br and gitinfo.ref_exists(st.cwd, br) else ""  # an unborn branch (no commit yet) is not recorded
+    wt, br = _claim_place(st, args)
     lease = parse_duration(args.lease) if args.lease else dt.timedelta(hours=st.cfg["claims"]["lease_hours"])
     out = {}
 
@@ -277,6 +308,11 @@ def cmd_claim(args):
                           fix=f"wk commit {card.id}   (then claim it)")
         cur = f.get("claim")
         log = "claimed"
+        unbound, override = _unbound(st, args, f.get("kind", ""))
+        if override and not args.why:
+            raise WkError(f"{card.id}: a claim without a git worktree needs a reason here ([claims] bind_worktree is on)",
+                          code=REFUSED, fix=f"wk claim {card.id} --no-worktree --why \"<why: e.g. shared checkout, remote run>\"")
+        role = _role_change(st, cur, who)
         lane = clean(args.lane or f.get("lane") or os.environ.get("WK_LANE") or agent)
         blockers = [b for b in f.get("blocked-by", "").replace(",", " ").split()
                     if rows.get(b, {}).get("state") in LIVE_STATES]
@@ -285,16 +321,28 @@ def cmd_claim(args):
                           fix=f"finish {blockers[0]} first (wk show {blockers[0]}), or pick another item: wk list")
         others = [r for r in rows.values() if r["id"] != card.id and r["state"] == "active" and r["claim"]]
         busy = [r for r in others if r["lane"] == lane]
-        if cur != who and len(busy) >= st.lane_limit(lane):
+        if cur != who and not role and len(busy) >= st.lane_limit(lane):
+            fix = f"wk park {busy[0]['id']} --reason \"<why>\" --resume \"<next step>\" --until <trigger>   (then claim)"
+            if not (args.as_ or args.lane or os.environ.get("WK_AGENT") or os.environ.get("WK_LANE")):
+                fix = (f"if you are another agent (e.g. a subagent), name yourself: WK_AGENT=<name> wk claim {card.id}"
+                       f"   or: wk claim {card.id} --lane <lane>   (lane {lane} is the default of every agent "
+                       f"without WK_AGENT); else: {fix}")
             raise WkError(f"lane {lane} is at its WIP limit ({len(busy)}/{st.lane_limit(lane)}: "
-                          f"{', '.join(r['id'] for r in busy)})", code=REFUSED,
-                          fix=f"wk park {busy[0]['id']} --reason \"<why>\" --resume \"<next step>\" --until <trigger>   (then claim)")
-        same = [r for r in others if wt and r["worktree"] == wt and (r["branch"] or "") == (br or "")]
-        if same and cur != who:
+                          f"{', '.join(r['id'] for r in busy)})", code=REFUSED, fix=fix)
+        same = [] if unbound else [r for r in others if wt and r["worktree"] == wt and (r["branch"] or "") == (br or "")]
+        if same and cur != who and not role:
+            home = f.get("worktree")
+            if home and home != wt and os.path.isdir(home):  # the item already has its own worktree (F-7)
+                fix = f"cd {home} && wk claim {card.id}   or, for another agent: wk claim {card.id} --worktree {home}"
+            else:
+                fix = (f"wk park {same[0]['id']} ... first, or claim it for another git worktree: "
+                       f"wk claim {card.id} --worktree <path>   (new one: git worktree add ../<dir> -b <branch>), "
+                       f"or without a worktree: wk claim {card.id} --no-worktree --why \"<why>\"")
             raise WkError(f"git worktree {wt} ({br or '-'}) already has active item {same[0]['id']} "
-                          "(one active item = one worktree = one branch = one owner)", code=CONFLICT,
-                          fix=f"wk park {same[0]['id']} ... first, or work in another git worktree: git worktree add ../<dir> -b <branch>")
-        if cur and cur != who:
+                          "(one active item = one worktree = one branch = one owner)", code=CONFLICT, fix=fix)
+        if role:
+            log = f"role change: {cur} -> {who}"
+        elif cur and cur != who:
             try:
                 expired = parse_ts(f.get("lease", "")) <= tx.t
             except ValueError:
@@ -316,20 +364,29 @@ def cmd_claim(args):
             log = f"takeover from {cur}: {args.why}"
         f["claim"] = who
         f["lane"] = lane
-        if cur != who:
+        if cur != who and not role:
             f["since"] = iso(tx.t)
         f["active"] = iso(tx.t)
         f["lease"] = iso(tx.t + lease)
-        if wt:
-            f["worktree"] = wt
-        if br:
-            f["branch"] = br
+        if unbound:  # bound to no git worktree; where it was claimed is in the log line only
+            if f.get("worktree") or f.get("branch"):
+                f["prev-worktree"] = f"{f.get('worktree') or '-'} @ {f.get('branch') or '-'}"
+            f.pop("worktree", None)
+            f.pop("branch", None)
+            log += f" (no worktree; in {socket.gethostname()}:{st.cwd})" + (f": {args.why}" if override else "")
+        else:
+            if wt:
+                f["worktree"] = wt
+            if br:
+                f["branch"] = br
         if card.state in ("open", "parked", "blocked", "review"):
             f["state"] = "active"
         for k in ("resurface", "reason", "waits-on"):
             f.pop(k, None)
-        return tx.put(card, op="takeover" if out.get("displaced") else "claim", log=log,
-                      event={"why": args.why} if args.why else None)
+        ev = {"why": args.why} if args.why else {}
+        if role:
+            ev["role-from"] = cur
+        return tx.put(card, op="takeover" if out.get("displaced") else "claim", log=log, event=ev or None)
     with st.lane_lock():  # FORMAT 15.12: recount WIP from fresh rows while holding it
         rows.update(st.all_rows())
         c = card_write(st, args.id, "claim", fn)
@@ -338,9 +395,43 @@ def cmd_claim(args):
     text = f"{c.id} claimed by {c.fields['claim']} until {c.fields['lease']}"
     if out.get("displaced"):
         text += f" (took over from {out['displaced']['agent']})"
+    if not c.fields.get("worktree"):
+        text += " (no worktree)"
     if data["resume"]:
         text += "\nResume:\n" + data["resume"]
     emit(args, data, text)
+
+
+def cmd_release(args):
+    """Drop a claim (FORMAT 15.16): active -> open, claim/lease gone, Resume and lane kept; the worktree binding
+    moves to prev-worktree. Another agent's running lease needs --force. Journalled with the reason."""
+    st = Store.discover()
+
+    def fn(tx, card):
+        check_rev(card, args.if_rev)
+        refuse_record(card, "released")
+        f = card.fields
+        cur = f.get("claim")
+        if not cur:
+            raise WkError(f"{card.id} is not claimed", code=REFUSED, fix=f"wk show {card.id}")
+        if cur != me(st) and not _role_change(st, cur, me(st)):
+            try:
+                running = parse_ts(f.get("lease", "")) > tx.t
+            except ValueError:
+                running = False
+            if running and not args.force:
+                raise WkError(f"{card.id} is claimed by {cur} (lease until {f.get('lease')})", code=CONFLICT,
+                              fix=f"ask {cur}, or: wk release {card.id} --force --why \"{args.why}\"")
+        if f.get("worktree") or f.get("branch"):
+            f["prev-worktree"] = f"{f.get('worktree') or '-'} @ {f.get('branch') or '-'}"
+        for k in ("claim", "since", "lease", "active", "worktree", "branch"):
+            f.pop(k, None)
+        if card.state == "active":
+            f["state"] = "open"
+        return tx.put(card, op="release", log=f"released ({cur}): {args.why}", event={"why": args.why, "from": cur})
+    c = card_write(st, args.id, "release", fn)
+    emit(args, {"id": c.id, "state": c.state, "lane": c.fields.get("lane", ""), "rev": c.rev},
+         f"{c.id} released · {c.state}" + (f" · lane {c.fields['lane']}" if c.fields.get("lane") else ""))
 
 
 def _shelve(st, tx, card, args):
@@ -904,6 +995,16 @@ def build_parser():
     sp.add_argument("--takeover", action="store_true")
     sp.add_argument("--force", action="store_true")
     sp.add_argument("--why")
+    sp.add_argument("--worktree", help="claim for the git worktree at this path (a coordinator claiming for an agent)")
+    sp.add_argument("--no-worktree", action="store_true",
+                    help="bind the claim to no git worktree (shared checkout, remote run); needs --why unless "
+                         "[claims] bind_worktree = false or the kind is in [claims] unbound_kinds")
+
+    sp = add("release", cmd_release, "drop a claim without parking: the item goes back to open, its Resume is kept")
+    sp.add_argument("id")
+    sp.add_argument("--why", required=True)
+    sp.add_argument("--force", action="store_true", help="release another agent's claim whose lease still runs")
+    sp.add_argument("--if-rev", type=int)
 
     sp = add("park", cmd_park, "park (or block) an item: needs a Resume and a resurface trigger")
     sp.add_argument("id")
@@ -1030,6 +1131,18 @@ def main(argv=None):
     argv = list(sys.argv[1:] if argv is None else argv)
     as_json = "--json" in argv
     argv = [a for a in argv if a != "--json"] or ["list"]  # bare `wk` shows the worklist
+    if argv[0] == "--agent" and len(argv) > 1 or argv[0].startswith("--agent="):  # wk --agent <name> <cmd>: WK_AGENT
+        name = argv[0].split("=", 1)[1] if "=" in argv[0] else argv[1]
+        argv = argv[1:] if "=" in argv[0] else argv[2:]
+        old = os.environ.get("WK_AGENT")
+        os.environ["WK_AGENT"] = name
+        try:
+            return main((argv or ["list"]) + (["--json"] if as_json else []))
+        finally:  # in-process callers (tests, the MCP server) keep their environment
+            if old is None:
+                os.environ.pop("WK_AGENT", None)
+            else:
+                os.environ["WK_AGENT"] = old
     parser = build_parser()
     try:
         args = _parse(parser, argv)

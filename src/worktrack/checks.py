@@ -57,7 +57,8 @@ def stale(st, rows, t, hours=None):
     return out
 
 
-def check(st, t, hours=None):
+def check(st, t, hours=None, cheap=False):
+    """All problems. cheap (the Stop hook): skip the git-heavy proof check."""
     problems = _format_problems(st)
     b = st.cfg["budgets"]
     rows = {}
@@ -115,8 +116,9 @@ def check(st, t, hours=None):
     problems += stale(st, rows, t, hours)
     problems += orphan_worktrees(st, rows)
     try:  # proofs of recent done items must be on the integration target (FORMAT 15.1); never breaks the check
-        from .commands.proofs import check_problems
-        problems += check_problems(st, rows)
+        if not cheap:
+            from .commands.proofs import check_problems
+            problems += check_problems(st, rows)
     except Exception:
         pass
     from .commands import branches

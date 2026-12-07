@@ -27,7 +27,12 @@ TOOLS = {
     "claim": ("claim an item (one claim wins; takeover needs takeover and why)", [
         ("!id", "pos", _STR, "item id"), ("as", "opt", _STR, "claim as this name"), ("lane", "opt", _STR, "lane"),
         ("lease", "opt", _STR, "lease length"), ("takeover", "bool", "boolean", "take over another claim"),
-        ("force", "bool", "boolean", "force"), ("why", "opt", _STR, "reason")]),
+        ("force", "bool", "boolean", "force"), ("why", "opt", _STR, "reason"),
+        ("worktree", "opt", _STR, "claim for the git worktree at this path"),
+        ("no-worktree", "bool", "boolean", "bind to no git worktree (shared checkout, remote run); needs why unless configured")]),
+    "release": ("drop a claim without parking: back to open, Resume and lane kept", [
+        ("!id", "pos", _STR, "item id"), ("!why", "opt", _STR, "reason"),
+        ("force", "bool", "boolean", "release another agent's running claim"), ("if-rev", "opt", _STR, "expected revision")]),
     "note": ("append a log note, a close-when criterion or a link", [
         ("!id", "pos", _STR, "item id"), ("text", "pos", _STR, "note text"), ("when", "opt", _STR, "close-when criterion"),
         ("link", "opt", _STR, "link"), ("section", "opt", _STR, "append to this kind section"),
