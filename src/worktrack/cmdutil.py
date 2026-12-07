@@ -6,11 +6,11 @@ import os
 import re
 
 from . import gitinfo
-from .card import CLOSED_STATES, LIVE_STATES, SEP, Card, clean
+from .card import CLOSED_STATES, LIVE_STATES, RECORD_STATE, SEP, Card, clean
 from .store import Store, short_group
 from .util import (CONFLICT, NOT_FOUND, REFUSED, USAGE, WkError, iso, now, one_line, parse_ts, tokens)
 
-PROOF_TYPES = "commit:<sha> | trailer:<ref> | test:<result-file> | bench:<id> | unverified:<text>"
+PROOF_TYPES = "commit:<sha> | trailer:<ref> | test:<result-file> | bench:<id> | evidence:<ev-id> | unverified:<text>"
 TRIGGER_HELP = "date:YYYY-MM-DD | after:<id> | event:<text> | area:<area>"
 
 
@@ -24,6 +24,13 @@ def card_write(st, cid, op, fn):
                 continue
             return fn(tx, tx.card(cid))
     raise WkError(f"{cid} keeps moving between groups", code=CONFLICT, fix=f"wk show {cid}; then retry")
+
+
+def refuse_record(card, what):
+    """Evidence records (FORMAT 15.13) are never work: claim, park, close, commit and order refuse them."""
+    if card.state == RECORD_STATE:
+        raise WkError(f"{card.id} is an evidence record: it cannot be {what}", code=REFUSED,
+                      fix=f"wk show {card.id}   (records are append-only; a correction is: wk measure ... --supersedes {card.id})")
 
 
 def check_rev(card, if_rev):
@@ -63,6 +70,16 @@ def parse_proof(st, cid, spec):
         except OSError:
             raise WkError(f"test result file {val} not readable", code=REFUSED, fix=fix)
         return f"test:sha256:{h}@{os.path.basename(val)}"
+    if typ == "evidence" or (typ == "bench" and val.startswith("ev-")):
+        row = st.all_rows().get(val)
+        if row is None or row["state"] != RECORD_STATE:
+            raise WkError(f"{val} is not an evidence record", code=REFUSED,
+                          fix=f"wk evidence ls   (find the record), or: wk close {cid} --reason done --proof unverified:<text>")
+        if row["verdict"] != "pass":
+            raise WkError(f"evidence {val} has verdict {row['verdict'] or '-'}, not pass", code=REFUSED,
+                          fix=f"wk measure \"<what>\" --verdict pass --supersedes {val} ...   (a new record), "
+                              f"or: wk close {cid} --reason done --proof unverified:<text>")
+        return f"{typ}:{val}"
     if typ == "bench":
         return f"bench:{val}"
     if typ == "unverified":

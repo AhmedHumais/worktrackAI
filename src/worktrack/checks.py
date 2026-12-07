@@ -4,7 +4,7 @@ import os
 import re
 
 from . import config, gitinfo, journal
-from .card import FREE_SECTIONS, LIVE_STATES, apply_event
+from .card import FREE_SECTIONS, LIVE_STATES, RECORD_STATE, apply_event
 from .lock import is_stale, read_lock
 from .store import FORMAT, LEGACY_WORKLIST, WORKLIST, archive_card, archive_file, archive_rel, short_group
 from .util import atomic_write, iso, parse_ts, tokens
@@ -72,6 +72,8 @@ def check(st, t, hours=None):
             if row and row["rev"] == str(c.rev) and row["sechash"] != c.section_hashes():
                 problems.append(_p("hand-edit-pending", c.id, "free text edited by hand, not yet absorbed",
                                    f"wk show {c.id}   (absorbs it as a note event)", key))
+            if c.state == RECORD_STATE:
+                problems += evidence_problems(st, c, key)
             if not c.live:
                 continue
             live += 1
@@ -104,6 +106,50 @@ def check(st, t, hours=None):
     problems += stale(st, rows, t, hours)
     problems += orphan_worktrees(st, rows)
     return problems
+
+
+def _file_sha16(path):
+    import hashlib
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        for chunk in iter(lambda: f.read(1 << 20), b""):
+            h.update(chunk)
+    return h.hexdigest()[:16]
+
+
+def _local_path(st, p):
+    return p if os.path.isabs(p) else os.path.join(st.code_root or st.cwd, p)
+
+
+def evidence_problems(st, c, key):
+    """The evidence-* problems of one record (FORMAT 15.13)."""
+    out, f = [], c.fields
+    if not f.get("conditions"):
+        out.append(_p("evidence-no-conditions", c.id, f"{c.id} has no conditions",
+                      f"wk measure \"<what>\" --supersedes {c.id} --cond <k=v> ...", key))
+    if not f.get("method") and not f.get("script"):
+        out.append(_p("evidence-no-method", c.id, f"{c.id} has neither method nor script",
+                      f"wk measure \"<what>\" --supersedes {c.id} --cmd \"<command>\" ...", key))
+    for ent in [e.strip() for e in (f.get("artifact") or "").split(";") if e.strip()]:
+        m = re.match(r"^(.*?)(?: sha256:([0-9a-f]{16}))?(?: size:(\d+))?$", ent)
+        path, want = m.group(1), m.group(2)
+        if re.match(r"^[a-z][a-z0-9+.-]*://", path):
+            continue
+        real = _local_path(st, path)
+        if not os.path.exists(real):
+            out.append(_p("evidence-artifact-missing", c.id, f"{c.id}: artifact {path} does not exist",
+                          f"restore {path}, or record the correction: wk measure \"<what>\" --supersedes {c.id} ...", key))
+        elif want and os.path.isfile(real):
+            if _file_sha16(real) != want:
+                out.append(_p("evidence-artifact-changed", c.id, f"{c.id}: artifact {path} changed (sha256 differs)",
+                              f"restore {path}, or record the correction: wk measure \"<what>\" --supersedes {c.id} ...", key))
+    if f.get("script") and "@sha256:" in f["script"]:
+        path, _, want = f["script"].rpartition("@sha256:")
+        real = _local_path(st, path)
+        if os.path.isfile(real) and _file_sha16(real) != want:
+            out.append(_p("evidence-script-changed", c.id, f"{c.id}: script {path} changed (sha256 differs)",
+                          f"restore {path}, or record the re-run: wk measure \"<what>\" --supersedes {c.id} ...", key))
+    return out
 
 
 def orphan_worktrees(st, rows):

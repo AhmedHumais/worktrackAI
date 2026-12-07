@@ -2,7 +2,7 @@
 from ..card import LIVE_STATES
 from ..cmdutil import card_write, check_rev, emit
 from ..store import Store, row_l0, short_group
-from ..util import CONFLICT, REFUSED, WkError, short_ts
+from ..util import CONFLICT, REFUSED, USAGE, WkError, short_ts
 
 VERDICTS = ["open", "supported", "refuted", "inconclusive"]
 
@@ -92,7 +92,12 @@ def cmd_verdict(args):
 
 
 def cmd_evidence(args):
+    if args.id in ("ls", "show", "compare"):  # the registry forms (FORMAT 15.13)
+        from .registry import cmd_evidence_sub
+        return cmd_evidence_sub(args)
     st = Store.discover()
+    if not args.why:
+        raise WkError("--why is required", code=USAGE, fix=f"wk evidence {args.id} --for <finding-id|ev-id> --why \"<text>\"")
     if bool(args.for_) == bool(args.against):
         raise WkError("give exactly one of --for or --against", code=REFUSED,
                       fix=f"wk evidence {args.id} --for <finding-id> --why \"<text>\"")
@@ -101,8 +106,8 @@ def cmd_evidence(args):
     row = st.all_rows().get(fid)
     if row is None:
         st.group_of(fid)
-    if row["kind"] != "finding":
-        raise WkError(f"{fid} is a {row['kind']}, evidence must be a finding", code=REFUSED,
+    if row["kind"] not in ("finding", "evidence"):
+        raise WkError(f"{fid} is a {row['kind']}, evidence must be a finding or a record", code=REFUSED,
                       fix=f"wk new \"<title>\" --kind finding   (then record it with wk evidence)")
 
     def fn(tx, card):
@@ -165,8 +170,13 @@ def register(add):
     sp.add_argument("id")
     sp.add_argument("--for", dest="for_", metavar="FINDING")
     sp.add_argument("--against", metavar="FINDING")
-    sp.add_argument("--why", required=True)
+    sp.add_argument("--why")
     sp.add_argument("--if-rev", type=int)
+    sp.add_argument("rest", nargs="*", help="ls|show|compare: the record id(s)")  # registry forms (15.13)
+    sp.add_argument("--target")
+    sp.add_argument("--series")
+    sp.add_argument("--since")
+    sp.add_argument("--project", action="store_true")
 
     sp = add("reviewed", cmd_reviewed, "clear review-due (one --cause \"<cause> <id>\", or all)")
     sp.add_argument("id")

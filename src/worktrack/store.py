@@ -16,7 +16,7 @@ from contextlib import contextmanager
 from pathlib import Path
 
 from . import config, gitinfo, ids, journal
-from .card import CLOSED_STATES, FREE_SECTIONS, LIVE_STATES, Card, GroupFile, apply_event, clean
+from .card import CLOSED_STATES, FREE_SECTIONS, LIVE_STATES, RECORD_STATE, Card, GroupFile, apply_event, clean
 from .lock import GroupLock
 from .util import (CONFLICT, NOT_FOUND, REFUSED, USAGE, WkError, atomic_write, crash_point, iso, now, sha,
                    short_ts, slug)
@@ -118,6 +118,13 @@ class Store:
     def register_key(self, kind, area):
         return self.norm_group(f"registers/{kind}/{area or 'general'}")
 
+    def evidence_key(self, area, t):
+        """Group key of the evidence records of an area and month: evidence/<area>/<YYYY-MM> (FORMAT 15.13)."""
+        area = (area or "general").strip().strip("/")
+        if not GROUP_RX.match(area):
+            raise WkError(f"bad area '{area}'", code=USAGE, fix="use lower-case path segments, e.g. perf/startup")
+        return f"evidence/{area}/{t:%Y-%m}"
+
     def group_path(self, key):
         return self.root / f"{key}.md"
 
@@ -129,7 +136,7 @@ class Store:
 
     def group_keys(self):
         out = []
-        for top in ("groups", "registers"):
+        for top in ("groups", "registers", "evidence"):
             for p in sorted((self.root / top).rglob("*.md")):
                 out.append(str(p.relative_to(self.root))[:-3].replace(os.sep, "/"))
         return out
@@ -561,6 +568,8 @@ class Tx:
         to_key = group or cur_key
         if to_key is None:
             raise WkError("no group for a new card", code=USAGE)
+        if orig is not None and orig.state == RECORD_STATE and op != "absorb":
+            self._guard_record(orig, card, cur_key, to_key)
         if to_key not in self.groups:
             self.add_key(to_key)
         fields = {k: v for k, v in card.fields.items() if k != "hash" and v not in (None, "")}
@@ -599,6 +608,16 @@ class Tx:
         newc = apply_event(orig, ev, b["log_entries"])
         self._place(newc, cur_key, to_key)
         return newc
+
+    @staticmethod
+    def _guard_record(orig, card, cur_key, to_key):
+        """Evidence records are append-only (FORMAT 15.13): only the free sections may grow."""
+        skip = ("hash", "rev", "updated")
+        a = {k: v for k, v in orig.fields.items() if k not in skip}
+        b = {k: v for k, v in card.fields.items() if k not in skip and v not in (None, "")}
+        if a != b or orig.title != card.title or orig.when != card.when or cur_key != to_key:
+            raise WkError(f"{orig.id} is an evidence record: it is append-only", code=REFUSED,
+                          fix=f"wk measure \"<what>\" --supersedes {orig.id} ...   (a correction is a new record), or: wk note {orig.id} --section Notes \"<text>\"")
 
     def commit(self):
         if not self.events and not self.changed:

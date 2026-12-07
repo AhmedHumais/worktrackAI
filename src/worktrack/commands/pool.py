@@ -1,7 +1,7 @@
 """pool commands (see docs/FORMAT.md 15.1 and 15.9): wk idea, wk commit, wk pool."""
 import argparse
 
-from ..cmdutil import card_write, check_rev, emit
+from ..cmdutil import card_write, check_rev, emit, refuse_record
 from ..store import Store, rank_key, short_group
 from ..util import REFUSED, WkError
 
@@ -30,6 +30,7 @@ def cmd_commit(args):
 
     def fn(tx, card):
         check_rev(card, args.if_rev)
+        refuse_record(card, "committed")
         if card.state not in ("option", "shelved"):
             raise WkError(f"{card.id} is {card.state}: only an option or a shelved item can be committed",
                           code=REFUSED, fix=f"wk show {card.id}")

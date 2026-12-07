@@ -18,6 +18,7 @@ DEFAULTS = {
         "hypothesis": ["Claim", "Prediction", "Kill criterion", "Caveats", "Evidence"],
         "experiment": ["Method", "Result"],
         "finding": ["Result", "Caveats", "Implications"],
+        "evidence": ["Result", "Caveats", "Notes"],
         "question": ["Caveats"],
         "*": ["Caveats"],
     },
@@ -48,6 +49,7 @@ idea = ["Abstract", "Value", "Open questions", "Caveats"]
 hypothesis = ["Claim", "Prediction", "Kill criterion", "Caveats", "Evidence"]
 experiment = ["Method", "Result"]
 finding = ["Result", "Caveats", "Implications"]
+evidence = ["Result", "Caveats", "Notes"]
 question = ["Caveats"]
 "*" = ["Caveats"]           # every other kind
 
