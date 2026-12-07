@@ -3,11 +3,11 @@ import datetime as dt
 import os
 import re
 
-from . import gitinfo, journal
+from . import config, gitinfo, journal
 from .card import FREE_SECTIONS, LIVE_STATES, apply_event
 from .lock import is_stale, read_lock
-from .store import LEGACY_WORKLIST, WORKLIST, short_group
-from .util import iso, parse_ts, tokens
+from .store import FORMAT, LEGACY_WORKLIST, WORKLIST, archive_card, archive_file, archive_rel, short_group
+from .util import atomic_write, iso, parse_ts, tokens
 
 
 def _p(code, cid, msg, fix, group=None):
@@ -55,7 +55,7 @@ def stale(st, rows, t, hours=None):
 
 
 def check(st, t, hours=None):
-    problems = []
+    problems = _format_problems(st)
     b = st.cfg["budgets"]
     rows = {}
     for key in st.group_keys():
@@ -141,10 +141,57 @@ def replay(st):
     return out
 
 
+def _format_problems(st):
+    if st.format < FORMAT:
+        return [_p("format-old", None, f"the store is format {st.format}; wk writes format {FORMAT}",
+                   "wk fsck --repair   (migrates config.toml; changes no existing line)")]
+    return []
+
+
+def replay_archive(st):
+    """The archive files the journal implies: {relative path: {id: Card}} for every path a close or reopen
+    event touched (a path whose cards were all reopened maps to {})."""
+    evs = [e for e in journal.events(st.root) if e.get("id") and e.get("fields")
+           and (e.get("archive") or e.get("unarchive"))]
+    evs.sort(key=lambda e: (e["id"], int(e["fields"].get("rev", 0)), e.get("ts", "")))
+    out = {}
+    for e in evs:
+        if e.get("archive"):
+            out.setdefault(archive_rel(e), {})[e["id"]] = archive_card(e)
+        else:
+            out.setdefault(e["unarchive"], {}).pop(e["id"], None)
+    return out
+
+
+def _archive_problems(st, expected):
+    out = []
+    for rel, cards in sorted(expected.items()):
+        p = st.root / rel
+        have = p.read_text(encoding="utf-8") if p.exists() else ""
+        want = archive_file(rel, list(cards.values())) if cards else ""
+        if have != want:
+            out.append(_p("archive-stale", None, f"{rel} does not match the journal", "wk fsck --repair"))
+    return out
+
+
+def migrate(st):
+    """Format 1 -> 2: config.toml gains the format line and the missing tables (atomic, no line changed)."""
+    path = st.root / "config.toml"
+    text = path.read_text(encoding="utf-8")
+    new = config.migrate_text(text)
+    if new != text:
+        atomic_write(path, new)
+    st.cfg = config.load(path)
+    st.format = int(st.cfg["project"].get("format", 1))
+
+
 def fsck(st, repair=False):
     """Check (and with repair=True fix) locks, temp files, sentinels, .idx sidecars, journal replay,
     structured hand edits and WORKLIST.md. Returns (problems, repaired)."""
-    problems, repaired = [], []
+    problems, repaired = _format_problems(st), []
+    if repair and st.format < FORMAT:
+        migrate(st)
+        repaired.append(f"migrated config.toml to format {FORMAT}")
     for p in list(st.root.rglob("*.lock")):
         info = read_lock(p)
         if is_stale(info, 120, p):
@@ -183,13 +230,15 @@ def fsck(st, repair=False):
     for cid, (gk, card, _) in rp.items():
         if cid not in seen:
             problems.append(_p("card-missing", cid, f"{cid} is in the journal but in no group file", "wk fsck --repair", gk))
+    arch = replay_archive(st)
+    problems += _archive_problems(st, arch)
     if (st.root / LEGACY_WORKLIST).exists():
         problems.append(_p("legacy-worklist", None, "WORKS.md is the old name of WORKLIST.md", "wk fsck --repair"))
     works = st.root / WORKLIST
     if not works.exists() or works.read_text(encoding="utf-8") != st.render_works():
         problems.append(_p("works-stale", None, "WORKLIST.md does not match the group files", "wk fsck --repair"))
     if repair:
-        repaired += _repair(st, sorted(set(keys) | rp_keys), rp)
+        repaired += _repair(st, sorted(set(keys) | rp_keys), rp, arch)
         remaining, _ = fsck(st, repair=False)
         return remaining, repaired
     return problems, repaired
@@ -200,7 +249,7 @@ def _sha16(text):
     return sha(text, 16)
 
 
-def _repair(st, keys, rp):
+def _repair(st, keys, rp, arch):
     done = []
     with st.write(keys, op="fsck", repair=True) as tx:
         # cards behind the journal, damaged by hand, or missing: rebuild them from the replay
@@ -217,6 +266,10 @@ def _repair(st, keys, rp):
                 damaged.discard(cid)
         for cid in damaged:
             done.append(f"{cid}: edited by hand and not in the journal; left as is")
+        for rel, cards in sorted(arch.items()):
+            if _archive_problems(st, {rel: cards}):
+                st.write_archive(rel, cards)
+                done.append(f"rebuilt {rel} from the journal")
         for key in tx.groups:
             tx.changed.add(key)  # rewrite every file, .idx and WORKLIST.md
         done.append("rewrote group files, .idx sidecars and WORKLIST.md")

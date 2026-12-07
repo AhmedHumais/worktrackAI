@@ -17,6 +17,7 @@ from .util import (CONFLICT, INTERNAL, NOT_FOUND, OK, PROBLEMS, REFUSED, USAGE, 
 from .cmdutil import (PROOF_TYPES, TRIGGER_HELP, card_write, check_rev, emit, me, parse_proof, parse_trigger,
                       trigger_due)
 from . import commands
+from .commands.archive import close_put
 
 
 # --- commands ---------------------------------------------------------------------------
@@ -79,6 +80,17 @@ def cmd_show(args):
     st = Store.discover()
     c, key, g = st.load_card(args.id)
     s, e = g.ranges[c.id]
+    if getattr(args, "full", False):
+        rel = c.fields.get("archived")
+        snap = st.read_archive(rel).get(c.id) if rel else None
+        if snap is None:
+            raise WkError(f"{c.id} has no archived card", code=NOT_FOUND,
+                          fix=f"wk show {c.id}   (only a closed item has an archive)")
+        text = snap.render()
+        emit(args, {"id": c.id, "level": 2, "full": True, "archived": rel, "rev": c.rev, "state": c.state,
+                    "group": short_group(key), "text": text, "tokens": tokens(text)},
+             f"# {rel} (archived card of {c.id})\n{text}")
+        return
     text = c.l0() if args.level == 0 else c.l1() if args.level == 1 else c.render()
     emit(args, {"id": c.id, "level": args.level, "file": st.rel(key), "range": [s, e], "rev": c.rev,
                 "state": c.state, "group": short_group(key), "text": text, "tokens": tokens(text)},
@@ -410,6 +422,7 @@ def cmd_close(args):
                                   code=REFUSED, fix=f"wk merged {card.id}   (after the merge)   or, deliberately: "
                                   f"wk close {card.id} --reason done --proof ... --unmerged --why \"<why>\"")
                 override = "unmerged"
+        was = card.state
         f["state"] = args.reason
         f["closed"] = iso(tx.t)
         if proofs:
@@ -423,8 +436,8 @@ def cmd_close(args):
         ev = {"why": args.why} if args.why else {}
         if override:
             ev["override"] = override
-        return tx.put(card, op="close", log=f"{args.reason}" + (" (UNMERGED override)" if override else "")
-                      + (f": {args.why}" if args.why else ""), event=ev or None)
+        return close_put(tx, card, was, log=f"{args.reason}" + (" (UNMERGED override)" if override else "")
+                         + (f": {args.why}" if args.why else ""), event=ev or None)
     c = card_write(st, args.id, "close", fn)
     emit(args, {"id": c.id, "state": c.state, "proof": c.fields.get("proof", ""), "rev": c.rev},
          f"{c.id} closed: {c.state}" + (f" · proof {c.fields['proof']}" if c.fields.get("proof") else ""))
@@ -827,6 +840,7 @@ def build_parser():
     sp = add("show", cmd_show, "show a card at a reading tier: -l 0 line, 1 head, 2 full card")
     sp.add_argument("id")
     sp.add_argument("-l", "--level", type=int, choices=[0, 1, 2], default=1)
+    sp.add_argument("--full", action="store_true", help="the archived card of a closed item (before its shrink)")
 
     sp = add("resume", cmd_resume, "the resume read (card, ancestors, events, git state), or --set/--append")
     sp.add_argument("id")

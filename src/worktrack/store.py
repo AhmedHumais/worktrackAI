@@ -137,6 +137,21 @@ class Store:
     def rel(self, key):
         return f"{key}.md"
 
+    def read_archive(self, rel):
+        """The cards of one archive file ({id: Card}); {} when it does not exist."""
+        try:
+            text = (self.root / rel).read_text(encoding="utf-8")
+        except FileNotFoundError:
+            return {}
+        return {c.id: c for c in GroupFile.parse(rel[:-3], text).cards}
+
+    def write_archive(self, rel, cards):
+        p = self.root / rel
+        if cards:
+            atomic_write(p, archive_file(rel, list(cards.values())))
+        elif p.exists():
+            p.unlink()
+
     # --- reading ----------------------------------------------------------------------
     def read_group(self, key):
         p = self.group_path(key)
@@ -382,6 +397,29 @@ def fmt_rank(d):
     return f"{i:07d}{frac.rstrip('0') if frac else ''}"
 
 
+def archive_rel(ev):
+    """Archive file of a close event: archive/<YYYY of the close>/<group key>.md (FORMAT 15.6)."""
+    return f"archive/{ev['archive']['when'][:4]}/{ev['group']}.md"
+
+
+def archive_card(ev):
+    """The archived snapshot card carried by a close event (shared by commit and the fsck replay)."""
+    a = ev["archive"]
+    fields = {k: str(v) for k, v in a["fields"].items()}
+    fields["rev"] = str(ev["fields"]["rev"])
+    c = Card(ev["id"], a["title"], fields, when=a.get("criteria"))
+    for name, text in a["sections"].items():
+        c.set_section(name, text)
+    c.fields["hash"] = c.struct_hash()
+    return c
+
+
+def archive_file(rel, cards):
+    """Render an archive file: one card per id, ordered by id (so a replay renders the same text)."""
+    g = GroupFile(rel[:-3], [], sorted(cards, key=lambda c: c.id))
+    return g.render()
+
+
 def row_l0(r):
     c = Card(r["id"], r["title"], {k: r.get(k, "") for k in ("state", "kind", "claim", "lease", "resurface", "closed")})
     return c.l0()
@@ -395,6 +433,7 @@ class Tx:
         self.locks, self.groups, self.events, self.changed = {}, {}, [], set()
         self.txn = ids.ulid()
         self.t = now()
+        self.arch_pending = []  # rolled-forward events whose archive effect must be (re)applied
         self.damaged = []  # (key, cid) with structured hand edits (repair mode only)
 
     def _event(self, **kw):
@@ -447,6 +486,8 @@ class Tx:
     def _apply_existing(self, ev):
         """Apply a journalled event to the files if they do not have it yet (idempotent)."""
         cid = ev["id"]
+        if ev.get("archive") or ev.get("unarchive"):
+            self.arch_pending.append(ev)
         cur, curkey = None, None
         for k, g in self.groups.items():
             c = g.get(cid)
@@ -568,6 +609,7 @@ class Tx:
         if self.events:
             journal.append(jpath, self.events)
         crash_point("after-journal")
+        self._write_archives()
         texts = {}
         for key in sorted(self.changed):
             g = self.groups[key]
@@ -586,6 +628,20 @@ class Tx:
         crash_point("after-idx")
         self.st.regen_works()
         self.committed = True
+
+    def _write_archives(self):
+        """Archive files of close events (written) and reopen events (card removed); idempotent, so a
+        roll-forward or a journal replay gives the same files. Runs under the group lock."""
+        files = {}
+        for ev in self.arch_pending + self.events:
+            if ev.get("archive"):
+                rel = archive_rel(ev)
+                files.setdefault(rel, self.st.read_archive(rel))[ev["id"]] = archive_card(ev)
+            elif ev.get("unarchive"):
+                rel = ev["unarchive"]
+                files.setdefault(rel, self.st.read_archive(rel)).pop(ev["id"], None)
+        for rel, cards in files.items():
+            self.st.write_archive(rel, cards)
 
     def release(self):
         for lock in self.locks.values():
