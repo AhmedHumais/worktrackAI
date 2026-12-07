@@ -270,6 +270,17 @@ class Store:
         finally:
             lock.release()
 
+    @contextmanager
+    def lane_lock(self):
+        """The store-wide lane lock (FORMAT 15.12): taken before any group lock, held until the group
+        transaction has committed, so lane WIP counts made under it cannot go stale."""
+        lock = GroupLock(self.root / "lanes.lock", self.writer, self.session)
+        lock.acquire()
+        try:
+            yield
+        finally:
+            lock.release()
+
     def lane_limit(self, lane):
         lanes = self.cfg.get("lanes", {})
         v = lanes.get(lane, lanes.get("default_wip", 1))

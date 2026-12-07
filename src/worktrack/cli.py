@@ -65,6 +65,8 @@ def cmd_new(args):
                                 "resurface": "after:" + args.blocked_by[0]})
         card.sections["Summary"] = (args.summary or "").strip()
         card.sections["Links"] = "\n".join(f"- {clean(x)}" for x in args.link or [])
+        if getattr(args, "abstract", None):
+            card.set_section("Abstract", args.abstract.strip())
         card.when = [[False, clean(w), ""] for w in args.when or []]
         tx.put(card, op="new", group=key, new_ulid=u)
     s, e = tx.groups[key].ranges[cid]
@@ -222,7 +224,7 @@ def cmd_claim(args):
     st = Store.discover()
     agent = clean(args.as_ or st.agent)
     who = f"{agent}@{st.writer}"
-    rows = st.all_rows()
+    rows = {}
     wt = gitinfo.toplevel(st.cwd) or ""
     br = gitinfo.branch(st.cwd)
     br = br if br and gitinfo.ref_exists(st.cwd, br) else ""  # an unborn branch (no commit yet) is not recorded
@@ -234,6 +236,9 @@ def cmd_claim(args):
             raise WkError(f"{card.id} is closed ({card.state})", code=REFUSED,
                           fix=f"wk new \"<follow-up>\" --link {card.id}")
         f = card.fields
+        if card.state in ("option", "shelved"):
+            raise WkError(f"{card.id} is in the pool ({card.state}), not committed to work", code=REFUSED,
+                          fix=f"wk commit {card.id}   (then claim it)")
         cur = f.get("claim")
         log = "claimed"
         lane = clean(args.lane or f.get("lane") or os.environ.get("WK_LANE") or agent)
@@ -289,7 +294,9 @@ def cmd_claim(args):
             f.pop(k, None)
         return tx.put(card, op="takeover" if out.get("displaced") else "claim", log=log,
                       event={"why": args.why} if args.why else None)
-    c = card_write(st, args.id, "claim", fn)
+    with st.lane_lock():  # FORMAT 15.12: recount WIP from fresh rows while holding it
+        rows.update(st.all_rows())
+        c = card_write(st, args.id, "claim", fn)
     data = {"id": c.id, "claim": c.fields["claim"], "lease": c.fields["lease"], "rev": c.rev,
             "resume": c.sections.get("Resume", ""), **out}
     text = f"{c.id} claimed by {c.fields['claim']} until {c.fields['lease']}"
@@ -300,6 +307,28 @@ def cmd_claim(args):
     emit(args, data, text)
 
 
+def _shelve(st, tx, card, args):
+    """wk park on a pool item: option -> shelved (FORMAT 15.1); no Resume, needs a trigger and Caveats."""
+    f = card.fields
+    if not args.until:
+        raise WkError(f"{card.id}: shelving needs a resurface trigger", code=REFUSED,
+                      fix=f"wk park {card.id} --until {TRIGGER_HELP} --caveats \"<what to know before resuming it>\"")
+    have = card.get_section("Caveats").strip()
+    if not args.caveats and not have:
+        raise WkError(f"{card.id}: shelving needs Caveats (none written yet)", code=REFUSED,
+                      fix=f"wk park {card.id} --until {args.until} --caveats \"<what to know before resuming it>\"")
+    if args.caveats:
+        card.set_section("Caveats", (have + "\n" if have else "") + args.caveats.strip())
+    f["resurface"] = parse_trigger(st, card.id, args.until)
+    f["state"] = "shelved"
+    f["parked"] = iso(tx.t)
+    if args.reason:
+        f["reason"] = one_line(args.reason, 120)
+    why = args.reason or args.why
+    return tx.put(card, op="park", log=f"shelved until {f['resurface']}" + (f"; {why}" if why else ""),
+                  event={"why": why} if why else None)
+
+
 def cmd_park(args):
     st = Store.discover()
 
@@ -308,6 +337,8 @@ def cmd_park(args):
         if not card.live:
             raise WkError(f"{card.id} is closed ({card.state})", code=REFUSED, fix=f"wk show {card.id}")
         f = card.fields
+        if card.state in ("option", "shelved"):
+            return _shelve(st, tx, card, args)
         fix = f"wk park {card.id} --resume \"<where it stopped; the next step>\" --until {TRIGGER_HELP}"
         if args.resume:
             card.sections["Resume"] = args.resume.strip()
@@ -331,6 +362,7 @@ def cmd_park(args):
         if args.reason:
             f["reason"] = one_line(args.reason, 120)
         f["state"] = "blocked" if (args.blocked or args.blocked_by) else "parked"
+        f["parked"] = iso(tx.t)
         for k in ("claim", "since", "lease", "active"):
             f.pop(k, None)
         why = args.reason or args.why
@@ -566,7 +598,8 @@ def cmd_alloc(args):
             raise WkError(f"{card.id} is closed ({card.state})", code=REFUSED, fix=f"wk show {card.id}")
         card.fields["lane"] = clean(args.lane)
         return tx.put(card, op="alloc", log=f"allocated to lane {args.lane}")
-    c = card_write(st, args.id, "alloc", fn)
+    with st.lane_lock():
+        c = card_write(st, args.id, "alloc", fn)
     emit(args, {"id": c.id, "lane": c.fields["lane"], "rev": c.rev}, f"{c.id} -> lane {c.fields['lane']}")
 
 
@@ -594,7 +627,8 @@ def cmd_reassign(args):
             f.pop(k, None)
         return tx.put(card, op="reassign", log=f"reassigned to lane {args.lane}" + (f" from {prev}" if prev else "")
                       + f": {args.why}", event={"why": args.why, "displaced": prev})
-    c = card_write(st, args.id, "reassign", fn)
+    with st.lane_lock():
+        c = card_write(st, args.id, "reassign", fn)
     emit(args, {"id": c.id, "lane": c.fields["lane"], "rev": c.rev}, f"{c.id} reassigned to lane {c.fields['lane']}")
 
 
@@ -809,6 +843,7 @@ def build_parser():
     sp.add_argument("--resume")
     sp.add_argument("--until", help=TRIGGER_HELP)
     sp.add_argument("--blocked", action="store_true")
+    sp.add_argument("--caveats", help="on an option: what to know before resuming it (shelves it)")
     sp.add_argument("--blocked-by", nargs="+", help="ids this item waits for (implies blocked)")
     sp.add_argument("--reason", help="why it is parked (shown in the worklist)")
     sp.add_argument("--why", help=argparse.SUPPRESS)
