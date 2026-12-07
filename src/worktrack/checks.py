@@ -10,6 +10,9 @@ from .store import FORMAT, INDEX, LEGACY_WORKLIST, WORKLIST, archive_card, archi
 from .util import atomic_write, iso, parse_ts, tokens
 
 
+SYNC_MARK = "[sync-conflict"  # `wk sync` puts this line between two kept versions of one free-text section
+
+
 def _p(code, cid, msg, fix, group=None):
     return {"code": code, "id": cid, "msg": msg, "fix": fix, "group": short_group(group) if group else None}
 
@@ -74,6 +77,11 @@ def check(st, t, hours=None):
                                    f"wk show {c.id}   (absorbs it as a note event)", key))
             if c.state == RECORD_STATE:
                 problems += evidence_problems(st, c, key)
+            for sname, stext in c.section_map().items():
+                if SYNC_MARK in stext:
+                    problems.append(_p("sync-conflict", c.id, f"{c.id}: section {sname} keeps two versions from `wk sync`",
+                                       f"wk show {c.id}; keep one version, delete the other and the {SYNC_MARK} line "
+                                       f"(wk note {c.id} --section {sname} --replace \"<text>\")", key))
             if not c.live:
                 continue
             problems += ref_problems(st, c, key)
