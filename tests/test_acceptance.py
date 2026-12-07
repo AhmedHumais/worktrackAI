@@ -210,15 +210,16 @@ def test_at20_resume_from_card_alone(wk, repo, monkeypatch):
     assert len(d["card"]) / 4 <= 1500 and len(out) / 4 <= 2000
 
 
-# AT22 (flag-only): closing 500 items shrinks WORKS.md; every closed card is still found.
+# AT22 (flag-only): closing 500 items shrinks WORKLIST.md; every closed card is still found.
 def test_at22_close_500(wk):
     cfg = wk.store / "config.toml"
-    cfg.write_text(cfg.read_text().replace("autocommit = true", "autocommit = false"))
+    cfg.write_text(cfg.read_text().replace("autocommit = true", "autocommit = false")
+                   .replace("queue_lines = 100", "queue_lines = 1000"))
     made = [new(wk, f"bulk item {n:03d} widget", "--group", f"bulk/g{n % 5}") for n in range(500)]
-    lines0 = len((wk.store / "WORKS.md").read_text().splitlines())
+    lines0 = len((wk.store / "WORKLIST.md").read_text().splitlines())
     for i in made:
         assert wk("close", i, "--reason", "dropped", "--why", "bulk test").code == 0
-    lines1 = len((wk.store / "WORKS.md").read_text().splitlines())
+    lines1 = len((wk.store / "WORKLIST.md").read_text().splitlines())
     assert lines1 < lines0 - 490
     for i in made[::50]:
         _, d = wk.j("find", i)

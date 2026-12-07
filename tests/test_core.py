@@ -6,7 +6,7 @@ from conftest import new
 
 def test_init_layout(wk):
     s = wk.store
-    for p in ["config.toml", "WORKS.md", "groups", "registers", "journal", ".gitignore"]:
+    for p in ["config.toml", "WORKLIST.md", "groups", "registers", "journal", ".gitignore"]:
         assert (s / p).exists(), p
     assert (s / ".git").exists()  # own repo by default
     r = wk("init", "--prefix", "tp")
@@ -45,10 +45,10 @@ def test_show_levels_exact_range(wk):
 
 def test_works_md_ids_only_no_paths(wk):
     i = new(wk, "Listed item")
-    w = (wk.store / "WORKS.md").read_text()
+    w = (wk.store / "WORKLIST.md").read_text()
     line = [ln for ln in w.splitlines() if i in ln][0]
     assert "/" not in line.split(i, 1)[1] and ".md" not in line
-    assert line.startswith("- [open]")
+    assert line.startswith("1. ")  # first in the QUEUE section
 
 
 def test_unknown_id_not_found_with_fix(wk):
