@@ -9,14 +9,15 @@ import re
 import sys
 
 from . import __version__, checks, config, gitinfo, ids, journal
-from .card import CLOSED_STATES, LIVE_STATES, SEP, Card, clean
+from .card import CLOSED_STATES, LIVE_STATES, RECORD_STATE, SEP, Card, clean
 from .store import WORKLIST, Store, fmt_rank, rank_key, row_l0, short_group
 from .util import (CONFLICT, INTERNAL, NOT_FOUND, OK, PROBLEMS, REFUSED, USAGE, WkError, iso, now, one_line,
                    parse_duration, parse_ts, tokens)
 
 from .cmdutil import (PROOF_TYPES, TRIGGER_HELP, card_write, check_rev, emit, me, parse_proof, parse_trigger,
-                      trigger_due)
+                      refuse_record, trigger_due)
 from . import commands
+from .commands import registry
 from .commands.archive import close_put
 
 
@@ -78,6 +79,8 @@ def cmd_new(args):
 
 def cmd_show(args):
     st = Store.discover()
+    if args.id.startswith("group:"):
+        return registry.group_show(st, args)
     c, key, g = st.load_card(args.id)
     s, e = g.ranges[c.id]
     if getattr(args, "full", False):
@@ -92,9 +95,11 @@ def cmd_show(args):
              f"# {rel} (archived card of {c.id})\n{text}")
         return
     text = c.l0() if args.level == 0 else c.l1() if args.level == 1 else c.render()
+    extra_lines, extra = registry.show_extras(st, c)  # linked evidence records (FORMAT 15.13)
+    shown = text.rstrip("\n") + ("\n" + "\n".join(extra_lines) if extra_lines else "")
     emit(args, {"id": c.id, "level": args.level, "file": st.rel(key), "range": [s, e], "rev": c.rev,
-                "state": c.state, "group": short_group(key), "text": text, "tokens": tokens(text)},
-         f"# {st.rel(key)}:{s}-{e} · rev {c.rev}\n{text}")
+                "state": c.state, "group": short_group(key), "text": text, "tokens": tokens(text), **extra},
+         f"# {st.rel(key)}:{s}-{e} · rev {c.rev}\n{shown}")
 
 
 def cmd_resume(args):
@@ -245,6 +250,7 @@ def cmd_claim(args):
     out = {}
 
     def fn(tx, card):
+        refuse_record(card, "claimed")
         if not card.live:
             raise WkError(f"{card.id} is closed ({card.state})", code=REFUSED,
                           fix=f"wk new \"<follow-up>\" --link {card.id}")
@@ -347,6 +353,7 @@ def cmd_park(args):
 
     def fn(tx, card):
         check_rev(card, args.if_rev)
+        refuse_record(card, "parked")
         if not card.live:
             raise WkError(f"{card.id} is closed ({card.state})", code=REFUSED, fix=f"wk show {card.id}")
         f = card.fields
@@ -405,6 +412,7 @@ def cmd_close(args):
 
     def fn(tx, card):
         check_rev(card, args.if_rev)
+        refuse_record(card, "closed")
         if not card.live:
             raise WkError(f"{card.id} is already closed ({card.state})", code=REFUSED, fix=f"wk show {card.id}")
         open_when = [n + 1 for n, w in enumerate(card.when) if not w[0]]
@@ -692,6 +700,9 @@ def cmd_order(args):
         st.group_of(args.id)
     queue = sorted((r for r in rows.values() if r["state"] == "open"), key=rank_key)
     ids_ = [r["id"] for r in queue]
+    if rows[args.id]["state"] == RECORD_STATE:
+        raise WkError(f"{args.id} is an evidence record: it cannot be ordered", code=REFUSED,
+                      fix=f"wk show {args.id}")
     if args.id not in ids_:
         raise WkError(f"{args.id} is not in the queue (state {rows[args.id]['state']})", code=REFUSED,
                       fix="wk list   (only open items are queued)")
