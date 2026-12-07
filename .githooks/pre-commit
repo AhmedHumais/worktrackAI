@@ -1,0 +1,3 @@
+#!/bin/sh
+# Refuse staged content that contains deny-listed strings (list kept outside the repo, see WK_DENYLIST).
+exec python3 "$(git rev-parse --show-toplevel)/tools/denylist_check.py" --staged

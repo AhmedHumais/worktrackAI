@@ -1,0 +1,9 @@
+#!/bin/sh
+# The repository owner is the only author: refuse AI attribution lines in commit messages.
+msg="$1"
+if grep -qiE '^[[:space:]]*co-authored-by:|generated (with|by) .*(claude|codex|gemini|copilot|gpt|ai\b)|🤖' "$msg"; then
+  echo "commit-msg: AI attribution lines (Co-Authored-By, 'Generated with ...') are not allowed." >&2
+  echo "  fix: remove those lines from the message and commit again" >&2
+  exit 1
+fi
+exec python3 "$(git rev-parse --show-toplevel)/tools/denylist_check.py" --file "$msg"
