@@ -376,3 +376,14 @@ Failure prints one object and exits with the error's code:
 
 Without `--json`, the same error goes to stderr as `error: <msg>` and `  fix: <command>`. Every
 refusal carries a `fix` that is the exact command to run next.
+
+## Integration, blocking and reassignment rules (added after the first trial)
+
+- **config:** `[git] integration_target = "main"` is the branch that queued items merge into.
+- **`wk close <id> --reason done`** on an item in the integration queue (`review` / `pending-merge`) is refused (exit 5) unless a `commit:` proof is an ancestor of the integration target. The only other way is a deliberate `--unmerged --why "<why>"`, which is journalled as `"override": "unmerged"` on the close event.
+- **`wk merged <id> [--commit <sha>] [--target <branch>]`** checks that the item's branch tip (or `--commit`) is merged into the target. If it is, it closes the item as done with proof `commit:<sha>`.
+- **`wk queue`** computes readiness live. An item is ready when it waits on nothing, its branch has an upstream, it has no unpushed commits, and the target is an ancestor of it (it is up to date). Otherwise `why` lists the reasons: `waits on <x>`, `not pushed`, `unpushed commits`, `behind <target>`, `branch missing`. WORKLIST.md shows only `waits-on <x|nothing>`, because readiness changes with git state.
+- **`wk new --blocked-by <id>...`** creates an item that is already blocked. **`wk block <id> --by <id>... [--reason]`** blocks an unclaimed item. Neither needs a Resume. A claimed item is parked instead: `wk park --blocked-by ... --resume ...`.
+- **`wk reassign <id> --lane L --why <why>`** of an *active* item needs `--resume "<...>"`, or a Resume written since the claim. It records `prev-worktree: <path> @ <branch>`, and the QUEUE line shows `was in <path> @ <branch>`.
+- **`orphan-worktree`:** a linked git worktree is an orphan only when no live card (active, parked, blocked or queued) names it in `worktree` or `prev-worktree`.
+- **Timestamps** in WORKLIST.md carry `Z` (UTC). **Durations** (`--lease`) accept `s`, `m`, `h` and `d`.
