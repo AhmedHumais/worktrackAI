@@ -1,7 +1,10 @@
 name: ci
+# CI minutes are scarce (owner 2026-12-07): run only for release tags or by hand.
+# Day-to-day changes are tested locally (both Python versions) before every push.
 on:
   push:
-  pull_request:
+    tags: ['v*']
+  workflow_dispatch:
 jobs:
   test:
     runs-on: ubuntu-latest
