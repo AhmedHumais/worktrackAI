@@ -15,8 +15,9 @@ def _p(code, cid, msg, fix, group=None):
 
 
 def stale(st, rows, t, hours=None):
-    """Stale live cards: claimed with no event for N hours, parked with no resurface trigger, a claim
-    whose branch is gone, a branch with commits newer than the last Resume write."""
+    """Stale live cards: claimed with no event for N hours, an ended lease, parked with no resurface
+    trigger, a claim whose branch or git worktree is gone. (Phase 2: a branch with commits newer than
+    the last Resume write.)"""
     hours = hours if hours is not None else st.cfg["claims"]["stale_hours"]
     out = []
     branch_cache = {}
@@ -44,8 +45,8 @@ def stale(st, rows, t, hours=None):
         b = r.get("branch")
         if b and st.code_root and r["state"] in ("active", "review", "pending-merge", "parked", "blocked"):
             if b not in branch_cache:
-                branch_cache[b] = (gitinfo.ref_exists(st.cwd, b), gitinfo.commit_time(st.cwd, b))
-            exists, ctime = branch_cache[b]
+                branch_cache[b] = gitinfo.ref_exists(st.cwd, b)
+            exists = branch_cache[b]
             if not exists:
                 out.append(_p("ref-missing", cid, f"branch {b} of this card does not exist",
                               f"wk note {cid} \"branch {b} gone: <what happened>\"   (then claim, park or close it)",
