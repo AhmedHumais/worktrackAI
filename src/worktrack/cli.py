@@ -8,7 +8,7 @@ import os
 import re
 import sys
 
-from . import __version__, checks, gitinfo, ids, journal
+from . import __version__, checks, config, gitinfo, ids, journal
 from .card import CLOSED_STATES, LIVE_STATES, SEP, Card, clean
 from .store import WORKLIST, Store, fmt_rank, rank_key, row_l0, short_group
 from .util import (CONFLICT, INTERNAL, NOT_FOUND, OK, PROBLEMS, REFUSED, USAGE, WkError, iso, now, one_line,
@@ -24,8 +24,9 @@ def cmd_init(args):
     cwd = os.getcwd()
     base = gitinfo.toplevel(cwd) or cwd
     prefix = args.prefix or (re.sub(r"[^a-z]", "", os.path.basename(base).lower())[:2] or "wk")
-    st = Store.init(cwd, prefix, args.name or os.path.basename(base), "embedded" if args.embedded else "own")
-    emit(args, {"root": str(st.root), "prefix": prefix},
+    st = Store.init(cwd, prefix, args.name or os.path.basename(base), "embedded" if args.embedded else "own",
+                    args.profile)
+    emit(args, {"root": str(st.root), "prefix": prefix, "profile": args.profile},
          f"initialised {st.root} (prefix {prefix}, mode {'embedded' if args.embedded else 'own'})")
 
 
@@ -179,7 +180,7 @@ def cmd_now(args):
     claimed = [r for r in live.values() if r["claim"] and r["id"] not in stale_ids]
     review = [r for r in live.values() if r["state"] in ("review", "pending-merge") and not r["claim"]]
     due = [r for r in live.values() if r["state"] in ("parked", "blocked") and r["resurface"]
-           and trigger_due(rows, r["resurface"], t)]
+           and trigger_due(rows, r["resurface"], t, r)]
     opn = sorted((r for r in live.values() if r["state"] == "open"), key=lambda r: (r["group"], r["rank"]))
     wl = st.root / WORKLIST
     worklist_lines = len(wl.read_text(encoding="utf-8").split("\n")) if wl.exists() else 0
@@ -447,9 +448,22 @@ def cmd_note(args):
     st = Store.discover()
     if not (args.text or args.when or args.link):
         raise WkError("nothing to note", code=USAGE, fix=f"wk note {args.id} \"<text>\"")
+    if args.section and not args.text:
+        raise WkError("--section needs the text", code=USAGE, fix=f"wk note {args.id} --section {args.section} \"<text>\"")
+    if args.replace and not args.section:
+        raise WkError("--replace needs --section", code=USAGE, fix=f"wk note {args.id} --section <Name> --replace \"<text>\"")
 
     def fn(tx, card):
         check_rev(card, args.if_rev)
+        if args.section:
+            allowed = config.section_names(st.cfg, card.fields.get("kind", "work"))
+            if args.section not in allowed + ["Summary", "Resume", "Links"]:
+                raise WkError(f"{card.id}: section '{args.section}' is not allowed for kind {card.fields.get('kind', 'work')}",
+                              code=REFUSED, fix=f"use --section with one of: {', '.join(allowed + ['Summary', 'Resume', 'Links'])}")
+            cur = card.get_section(args.section)
+            text = clean(args.text)
+            card.set_section(args.section, text if args.replace or not cur else cur + "\n" + text)
+            return tx.put(card, op="note", log=f"{args.section}: {one_line(text, 60)}")
         for w in args.when or []:
             card.when.append([False, clean(w), ""])
         if args.link:
@@ -793,6 +807,8 @@ def build_parser():
     sp.add_argument("--prefix")
     sp.add_argument("--name")
     sp.add_argument("--embedded", action="store_true", help="track the store in the code repository")
+    sp.add_argument("--profile", choices=["software", "research", "both"], default="both",
+                    help="which item kinds to enable (default both)")
 
     sp = add("new", cmd_new, "create an item")
     sp.add_argument("title")
@@ -875,6 +891,8 @@ def build_parser():
     sp.add_argument("text", nargs="?")
     sp.add_argument("--when", "-w", action="append")
     sp.add_argument("--link", action="append")
+    sp.add_argument("--section", help="append the text to this kind section (see FORMAT 15.3)")
+    sp.add_argument("--replace", action="store_true", help="with --section: replace the section text")
     sp.add_argument("--if-rev", type=int)
 
     sp = add("mv", cmd_mv, "move an item to another group (its id never changes)")

@@ -11,7 +11,7 @@ from .store import Store, short_group
 from .util import (CONFLICT, NOT_FOUND, REFUSED, USAGE, WkError, iso, now, one_line, parse_ts, tokens)
 
 PROOF_TYPES = "commit:<sha> | trailer:<ref> | test:<result-file> | bench:<id> | unverified:<text>"
-TRIGGER_HELP = "date:YYYY-MM-DD | after:<id> | event:<text>"
+TRIGGER_HELP = "date:YYYY-MM-DD | after:<id> | event:<text> | area:<area>"
 
 
 # --- helpers ----------------------------------------------------------------------------
@@ -81,13 +81,39 @@ def parse_trigger(st, cid, spec):
             raise WkError(f"bad date '{val}'", code=REFUSED, fix=fix)
     elif typ == "after":
         st.group_of(val)
-    elif typ != "event" or not val:
+    elif typ not in ("event", "area") or not val:
         raise WkError(f"bad resurface trigger '{spec}'", code=REFUSED, fix=fix)
     return f"{typ}:{one_line(val, 120)}"
 
 
-def trigger_due(rows, trig, t):
+def area_of_group(key):
+    """First path segment of a group key (groups/<area>/...), or the area of registers/<kind>/<area>."""
+    parts = key.split("/")
+    if parts[0] == "registers":
+        return parts[2] if len(parts) > 2 else ""
+    return parts[1] if parts[0] == "groups" and len(parts) > 1 else parts[0]
+
+
+def trigger_due(rows, trig, t, row=None):
     typ, _, val = trig.partition(":")
+    if typ == "area":
+        since = (row or {}).get("parked") or (row or {}).get("updated") or ""
+        if not since:
+            return False
+        try:
+            t0 = parse_ts(since)
+        except (ValueError, TypeError):
+            return False
+        for r in rows.values():
+            if r["kind"] != "finding" or area_of_group(r.get("group", "")) != val:
+                continue
+            for col in ("created", "closed"):
+                try:
+                    if r.get(col) and parse_ts(r[col]) > t0:
+                        return True
+                except (ValueError, TypeError):
+                    pass
+        return False
     if typ == "date":
         try:
             return dt.date.fromisoformat(val) <= t.date()
