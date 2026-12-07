@@ -1,0 +1,11 @@
+{
+  "name": "worktrack",
+  "owner": {"name": "AhmedHumais"},
+  "plugins": [
+    {
+      "name": "worktrack",
+      "source": "./",
+      "description": "Plain-text work tracker (wk) for parallel agent sessions: context hooks, skill and MCP server."
+    }
+  ]
+}

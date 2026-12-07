@@ -54,6 +54,35 @@ Every command takes `--json`. Exit codes: 0 ok, 1 internal error, 2 usage, 3 not
 4 conflict (lock, claim, revision), 5 refused (a rule), 6 problems found (`check`, `fsck`).
 Every error prints the command that fixes it.
 
+## Agent setup
+
+The short block below goes in `AGENTS.md` (`wk init --agent-files` writes it between `<!-- wk:begin -->` and
+`<!-- wk:end -->` markers, idempotently, and adds `@AGENTS.md` to a missing `CLAUDE.md`):
+
+```markdown
+Work context is injected at session start; otherwise run `wk context` (or `wk context <id>`). Follow the links it
+prints; never grep or read .works files directly.
+```
+
+**Claude Code** (plugin: hooks, skill and MCP server):
+
+```
+/plugin marketplace add AhmedHumais/worktrackAI
+/plugin install worktrack@worktrack
+```
+
+Or without the plugin: `wk hooks install --claude` (project; add `--global` for all projects;
+`wk hooks uninstall --claude` removes only wk's entries) and `claude mcp add worktrack -- wk mcp`.
+
+**Codex, Gemini CLI, Cursor** (no hooks; MCP server plus the AGENTS.md block above):
+
+```json
+{"mcpServers": {"worktrack": {"command": "wk", "args": ["mcp"]}}}
+```
+
+Put it in the tool's MCP config (Codex `~/.codex/config.toml` `[mcp_servers.worktrack]` with `command = "wk"`,
+`args = ["mcp"]`; Gemini `.gemini/settings.json`; Cursor `.cursor/mcp.json`).
+
 ## Rules block for AGENTS.md
 
 Paste this into your project's `AGENTS.md` (or `CLAUDE.md`):

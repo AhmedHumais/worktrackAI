@@ -1,0 +1,5 @@
+{
+  "mcpServers": {
+    "worktrack": {"command": "${CLAUDE_PLUGIN_ROOT}/bin/wk-run", "args": ["mcp"]}
+  }
+}
