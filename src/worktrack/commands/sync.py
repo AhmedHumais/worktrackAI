@@ -190,14 +190,16 @@ def merge_card(cid, b, o, t, keep, who):
         v, conflict = m3(bc.fields.get(k), oc.fields.get(k), tc.fields.get(k), ours_later)
         if conflict:
             other = tc.fields.get(k) if v == oc.fields.get(k) else oc.fields.get(k)
-            notes.append(f"{cid}: {k} was '{oc.fields.get(k)}' here and '{tc.fields.get(k)}' there; kept '{v}'")
+            notes.append(f"field-conflict {cid}: {k} was '{oc.fields.get(k)}' here and '{tc.fields.get(k)}' there; kept '{v}'")
             logs.append(f"sync: {k} was '{other}' on the other machine; kept '{v}'")
         if v not in (None, ""):
             fields[k] = v
     title, tconf = m3(bc.title, oc.title, tc.title, ours_later)
     when, wconf = m3(bc.when, oc.when, tc.when, ours_later)
     if tconf or wconf:
-        notes.append(f"{cid}: {'title' if tconf else 'close-when'} changed on both sides; kept the later one")
+        what = " and ".join(x for x, c in (("title", tconf), ("close-when", wconf)) if c)
+        notes.append(f"field-conflict {cid}: {what} changed on both sides; kept the later one")
+        logs.append(f"sync: {what} changed on both machines; kept the later version (the journal has both)")
     secs = {}
     names = list(dict.fromkeys(list(bc.section_map()) + list(oc.section_map()) + list(tc.section_map())))
     for s in names:
@@ -211,7 +213,7 @@ def merge_card(cid, b, o, t, keep, who):
             notes.append(f"{cid}: section {s} changed on both sides; both versions kept, marked {checks.SYNC_MARK}")
     if logs:
         secs["Log"] = "\n".join([x for x in secs.get("Log", "").split("\n") if x.strip()] +
-                                [f"- {iso(now())[:16].replace('T', ' ')} sync ({who}): {x}" for x in logs][:3])
+                                [f"- {iso(now())[:16].replace('T', ' ')} sync ({who}): {x}" for x in logs])
     rev = max(oc.rev, tc.rev) + 1
     fields["rev"] = str(rev)
     fields["updated"] = max(oc.fields.get("updated", ""), tc.fields.get("updated", ""), iso(now()))
@@ -407,7 +409,8 @@ def cmd_sync(args):
     lines += [f"  note: {n}" for n in report["notes"]]
     lines += [f"{p['code']}: {p['msg']}\n  fix: {p['fix']}" for p in conflicts]
     emit(args, report, "\n".join(lines))
-    return PROBLEMS if conflicts else 0
+    fields = [n for n in report["notes"] if n.startswith("field-conflict ")]
+    return PROBLEMS if conflicts or fields else 0
 
 
 def register(add):
