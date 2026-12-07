@@ -119,6 +119,8 @@ def check(st, t, hours=None):
         problems += check_problems(st, rows)
     except Exception:
         pass
+    from .commands import branches
+    problems += branches.stale_resume(st, rows, _p)
     return problems
 
 
