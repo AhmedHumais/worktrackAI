@@ -60,7 +60,7 @@ def test_unknown_id_not_found_with_fix(wk):
 
 def test_ls_filters_and_registers(wk):
     a = new(wk, "Work A", "--group", "core/cli")
-    q = new(wk, "Is X needed?", "--kind", "question", "--area", "core")
+    q = new(wk, "Is X needed?", "--kind", "question", "--register", "--area", "core")
     assert (wk.store / "registers" / "question" / "core.md").exists()
     _, d = wk.j("ls", "--group", "core/cli")
     assert [x["id"] for x in d["items"]] == [a]
