@@ -36,6 +36,8 @@ LAYOUT = [
     ["closed", "by", "proof", "proof-checked", "archived"],
     ["learned"],
     ["source", "aliases"],
+    ["refs"],
+    ["related"],
     ["created", "updated", "resumed"],
 ]
 KNOWN = [k for line in LAYOUT for k in line]

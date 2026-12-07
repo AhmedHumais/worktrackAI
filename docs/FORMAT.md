@@ -649,3 +649,41 @@ Commands:
 - `wk import ... --kind evidence` maps table rows to records (`what`, `etype`, `targets`, `metrics`,
   `conditions`, `method`, `verdict`, `result`, `series`, `date`); auto-capture is off for imports
   (conditions come from the table only), `source:` keeps it idempotent.
+
+### 15.14 Links, anchors and the store map (format part of W1-11)
+
+Typed links on a card (one structured line each; the line layout gains `refs` and `related` after
+`source`, `aliases`):
+
+- Existing: `parent`, `blocked-by`, `by` (supersedes/duplicate), `evidence`; records' `targets`.
+- `refs:` external files with a stable anchor, as STANDARD Markdown relative links (paths relative to
+  the code repository root), each followed by ` h=<8 hex>` (SHA-256 of the anchored span's text,
+  lines joined by `\n`), entries joined by `; `:
+  `refs: [ADR 25](docs/adr/0025.md#L120-L180) h=1a2b3c4d; [design](docs/DESIGN.md#lane-lock) h=9f8e7d6c`.
+  Anchors: `#L<a>-L<b>` (a line range, GitHub/VS Code style), `#L<a>` (one line), `#<heading-slug>`
+  (GitHub slug: lower case, spaces to `-`, punctuation removed; the span is the heading's section up
+  to the next heading of the same or higher level), or no anchor (the whole file; `h` over the file).
+  The label is free text without `]`. Plain-text output prints a ref as `path:<a>` (or `path`).
+- `related:` comma-separated `<id or group:<g>>[ (<role>)]`, roles `implements`, `tests`,
+  `documents`, `caused-by`, or free text without `,` and `)`:
+  `related: mp-4d8e2b (implements), group:core/cli (documents)`.
+- Computed, never stored: links into code from `Work: <id>` trailers and the branch diffstat.
+- Backlinks (target -> sources) live in the gitignored `.index/` folder, rebuilt from the cards by
+  `wk fsck` (and lazily when stale); the format of `.index/` is a local cache, not part of the store
+  format.
+- Anchor durability: `wk check` re-resolves each ref. A line range whose hash no longer matches is
+  searched for by content (the same lines elsewhere in the file: relocate), then by heading; `wk fsck
+  --repair` writes the relocated anchor (journalled op `ref-relocate` with the old and new anchor).
+  Not found, or a deleted file: problem `ref-broken` with a fix line.
+
+Generated files (derived, regenerated on every write like WORKLIST.md; never edited by hand):
+
+- WORKLIST.md and the views print each id as a Markdown link to its card's exact lines:
+  `[mp-7k2qf3](groups/perf/startup.md#L40-L58)` (paths relative to the store root). Structured lines
+  of cards keep plain ids (the card format is unchanged).
+- `INDEX.md` (llms.txt style), the single entry point when an agent has no item: a `# <project>`
+  line, a one-line blockquote of how to use it, then `## Areas` (one line per group:
+  `- [<group>](groups/<group>.md): <live> live, <active> active, <open> open; top: <id links>`),
+  `## Registers` (one line per register file with counts), `## Evidence` (one line per series:
+  latest record link, verdict, headline metrics), `## Pool` (option count, top 5 by score). Bounded
+  by `[budgets] index_lines` (default 150); overflow ends with `… more: wk ls`.
