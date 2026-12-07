@@ -7,7 +7,7 @@ import re
 
 from . import gitinfo
 from .card import CLOSED_STATES, LIVE_STATES, RECORD_STATE, SEP, Card, clean
-from .store import Store, short_group
+from .store import Store, blockers_of, short_group
 from .util import (CONFLICT, NOT_FOUND, REFUSED, USAGE, WkError, iso, now, one_line, parse_ts, tokens)
 
 PROOF_TYPES = "commit:<sha> | trailer:<ref> | test:<result-file> | bench:<id> | evidence:<ev-id> | unverified:<text>"
@@ -137,6 +137,9 @@ def trigger_due(rows, trig, t, row=None):
         except ValueError:
             return False
     if typ == "after":
+        ids = blockers_of(row) if row else []
+        if len(ids) > 1 or (ids and val in ids):  # several blockers: all must be closed (the stored after: is the first)
+            return all(rows.get(b, {}).get("state") in CLOSED_STATES for b in ids)
         r = rows.get(val)
         return bool(r and r["state"] in CLOSED_STATES)
     return False

@@ -201,8 +201,9 @@ def _item(r):
 def cmd_ls(args):
     st = Store.discover()
     rows = _filter_rows(st, args)
+    allrows = st.all_rows() if any(r.get("blocked-by") for r in rows) else None
     emit(args, {"items": [_item(r) for r in rows]},
-         "\n".join(f"{row_l0(r)}{SEP}{short_group(r['group'])}" for r in rows) or "(nothing)")
+         "\n".join(f"{row_l0(r, allrows)}{SEP}{short_group(r['group'])}" for r in rows) or "(nothing)")
 
 
 def cmd_now(args):

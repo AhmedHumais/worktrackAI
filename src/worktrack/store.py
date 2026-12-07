@@ -16,7 +16,7 @@ from contextlib import contextmanager
 from pathlib import Path
 
 from . import config, gitinfo, ids, journal
-from .card import CLOSED_STATES, FREE_SECTIONS, LIVE_STATES, RECORD_STATE, Card, GroupFile, apply_event, clean
+from .card import CLOSED_STATES, FREE_SECTIONS, LIVE_STATES, RECORD_STATE, SEP, Card, GroupFile, apply_event, clean
 from .lock import GroupLock
 from .util import (CONFLICT, NOT_FOUND, REFUSED, USAGE, WkError, atomic_write, crash_point, iso, now, sha,
                    short_ts, slug)
@@ -374,7 +374,7 @@ class Store:
         queue = sorted((r for r in live if r["state"] in ("open", "regressed")), key=rank_key)
         for n, r in enumerate(queue[:qmax], 1):
             out.append(f"{n}. {card_link(r)} · {r['title']} · {r['kind']}" + (" · REGRESSED" if r["state"] == "regressed" else "") + (f" · lane {r['lane']}" if r["lane"] else "")
-                       + (f" · blocked-by {r['blocked-by']}" if r["blocked-by"] else "")
+                       + (f" · {blocked_text(r, rows)}" if r["blocked-by"] else "")
                        + (f" · was in {r['prev-worktree']}" if r.get("prev-worktree") else ""))
         if len(queue) > qmax:
             out.append(f"… {len(queue) - qmax} more: wk ls --state open")
@@ -382,8 +382,9 @@ class Store:
         out.append("## BLOCKED / PARKED")
         for r in sorted((r for r in live if r["state"] in ("parked", "blocked")), key=rank_key):
             out.append(f"- {card_link(r)} · {r['title']} · {r['state']}" + (f" · {r['reason']}" if r["reason"] else "")
-                       + (f" · blocked-by {r['blocked-by']}" if r["blocked-by"] else "")
-                       + (f" · until {r['resurface']}" if r["resurface"] else "") + f" · resume: wk resume {r['id']}")
+                       + (f" · {blocked_text(r, rows)}" if r["blocked-by"] else "")
+                       + (f" · until {r['resurface']}" if r["resurface"] and not (r["blocked-by"] and r["resurface"].startswith("after:")) else "")
+                       + f" · resume: wk resume {r['id']}")
         out.append("")
         out.append("## INTEGRATION QUEUE")
         integ = sorted((r for r in live if r["state"] in ("review", "pending-merge")), key=rank_key)
@@ -443,12 +444,45 @@ class Store:
         for attempt in range(6):
             a = subprocess.run(["git", *add], cwd=root, capture_output=True, text=True)
             c = subprocess.run(["git", *commit, msg, *tail], cwd=root, capture_output=True, text=True)
-            if c.returncode == 0 or "nothing to commit" in (c.stdout + c.stderr) or \
-                    "nothing added" in (c.stdout + c.stderr):
+            if c.returncode == 0:
+                if g.get("autopush"):
+                    self.autopush()
+                return True
+            if "nothing to commit" in (c.stdout + c.stderr) or "nothing added" in (c.stdout + c.stderr):
                 return True
             time.sleep(0.05 * (attempt + 1))
         os.sys.stderr.write(f"warning: store auto-commit failed ({(a.stderr + c.stderr).strip()[:200]}); "
                             "the next write commits it\n")
+        return False
+
+    def autopush(self, timeout=20, tries=3):
+        """`[git] autopush = true`: push the store branch after an autocommit. Never blocks or fails a write:
+        a failure is one warning line. A store without a remote is skipped silently."""
+        root = str(self.root)
+
+        def git(*a, t=timeout):
+            return subprocess.run(["git", *a], cwd=root, capture_output=True, text=True, timeout=t)
+        try:
+            if not git("remote", "-v", t=10).stdout.strip():
+                return False
+            br = git("rev-parse", "--abbrev-ref", "HEAD", t=10).stdout.strip()
+            if not br or br == "HEAD":
+                return False
+            cmd = ["push", "-q"] if git("rev-parse", "--abbrev-ref", "@{u}", t=10).returncode == 0 \
+                else ["push", "-q", "origin", br]
+            err = ""
+            for attempt in range(tries):
+                try:
+                    p = git(*cmd)
+                    if p.returncode == 0:
+                        return True
+                    err = (p.stderr or p.stdout).strip()
+                except subprocess.TimeoutExpired:
+                    err = f"timed out after {timeout} s"
+                time.sleep(0.5 * (attempt + 1))
+        except (OSError, subprocess.SubprocessError) as e:
+            err = str(e)
+        os.sys.stderr.write(f"warning: store autopush failed ({err[:160]}); run: git -C {root} push\n")
         return False
 
     def next_rank(self, g=None):
@@ -508,9 +542,30 @@ def archive_file(rel, cards):
     return g.render()
 
 
-def row_l0(r):
+def blockers_of(r):
+    """The ids in a row's `blocked-by` (comma or space separated)."""
+    return (r.get("blocked-by") or "").replace(",", " ").split()
+
+
+def live_blockers(rows, r):
+    """Blockers not yet closed (an id that does not exist counts as live: never resurface on a typo)."""
+    return [b for b in blockers_of(r) if rows.get(b, {}).get("state") not in CLOSED_STATES]
+
+
+def blocked_text(r, rows=None):
+    """`blocked-by a,b,c (2 live)` (the count needs `rows`); empty when the row has no blocker."""
+    ids = blockers_of(r)
+    if not ids:
+        return ""
+    return f"blocked-by {','.join(ids)}" + (f" ({len(live_blockers(rows, r))} live)" if rows is not None else "")
+
+
+def row_l0(r, rows=None):
     c = Card(r["id"], r["title"], {k: r.get(k, "") for k in ("state", "kind", "claim", "lease", "resurface", "closed")})
-    return c.l0()
+    line = c.l0()
+    if r.get("state") in ("parked", "blocked") and blockers_of(r) and str(r.get("resurface", "")).startswith("after:"):
+        line = line.replace(f"{SEP}until {r['resurface']}", f"{SEP}{blocked_text(r, rows)}", 1)
+    return line
 
 
 class Tx:

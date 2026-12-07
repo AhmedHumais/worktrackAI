@@ -181,6 +181,8 @@ Paste this into your project's `AGENTS.md` (or `CLAUDE.md`):
 
 ## Projects that may not commit, or need one tracker file
 
+- Backup of the store: `[git] autopush = true` in `config.toml` pushes the store branch after each autocommit (short timeout, never blocks a write; `wk check` reports `unpushed`).
+
 - No commits in the code repository: `wk init --store ~/stores/proj` creates the store outside it, with
   autocommit off (add `--git` and the store directory becomes its own small repository). Nothing is written
   into the code repository (no `.gitignore` or exclude edit, no commit). The journal stays the audit trail.
