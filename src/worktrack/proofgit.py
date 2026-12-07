@@ -1,6 +1,8 @@
 """Proof checks against the code repository (FORMAT 15.1, `wk proofs`): is a done item's proof commit still on the
 integration target, was it squashed or rebased (same `git patch-id --stable`), or was it reverted. Read-only git;
 every question fails soft (None / empty) outside a repository. The history scans are capped (SCAN_MAX)."""
+import json
+import os
 import re
 import subprocess
 
@@ -59,13 +61,52 @@ class Scan:
         return self._reverts
 
     def pids(self):
-        """{patch-id: commit} over the target's non-merge commits (newest first wins nothing: the oldest is kept)."""
+        """{patch-id: commit} over the target's non-merge commits (newest first wins nothing: the oldest is kept).
+        Cached per repository in <git common dir>/worktrack-patch-ids.json, keyed by the target's head: a later run
+        reads only the commits added since (a full `git log -p` of a large history takes seconds)."""
         if self._pids is None:
-            self._pids = {}
-            diff = _run(self.cwd, ["log", "-p", "--no-merges", f"--max-count={SCAN_MAX}", self.target]) or ""
+            head = gitinfo.resolve_commit(self.cwd, self.target)
+            cache = _cache_path(self.cwd)
+            old = _load_cache(cache) if head else None
+            if old and old.get("head") == head:
+                self._pids = old["pids"]
+                return self._pids
+            base = old.get("head") if old and gitinfo.is_ancestor(self.cwd, old.get("head"), head) else None
+            self._pids = dict(old["pids"]) if base else {}
+            rng = f"{base}..{self.target}" if base else self.target
+            diff = _run(self.cwd, ["log", "-p", "--no-merges", f"--max-count={SCAN_MAX}", rng]) or ""
             for pid, c in reversed(_patch_ids(self.cwd, diff)):
-                self._pids[pid] = c
+                if base:
+                    self._pids.setdefault(pid, c)  # an older commit with the same patch-id stays
+                else:
+                    self._pids[pid] = c
+            if head and cache:
+                _save_cache(cache, {"head": head, "pids": self._pids})
         return self._pids
+
+
+def _cache_path(cwd):
+    d = gitinfo.common_dir(cwd)
+    return os.path.join(d, "worktrack-patch-ids.json") if d else None
+
+
+def _load_cache(path):
+    try:
+        with open(path, encoding="utf-8") as f:
+            data = json.load(f)
+        return data if isinstance(data.get("pids"), dict) and isinstance(data.get("head"), str) else None
+    except (OSError, ValueError, AttributeError, TypeError):
+        return None
+
+
+def _save_cache(path, data):
+    try:  # a cache: never fails the check (read-only checkouts simply rescan)
+        tmp = f"{path}.{os.getpid()}.tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(data, f)
+        os.replace(tmp, path)
+    except OSError:
+        pass
 
 
 def revert_chain(reverts, sha):

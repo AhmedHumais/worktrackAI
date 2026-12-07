@@ -738,6 +738,8 @@ unbound_kinds = ["idea", "hypothesis", "experiment", "question"]   # these kinds
   redirections, and no `--agent`/`--as`/`WK_AGENT` yet) becomes `wk --agent <agent_type>-<first 8 of
   agent_id> ...` and is allowed (`permissionDecision: allow`; deny and ask rules still apply).
 - The Stop hook runs `wk check` without the git proof check and ignores info-level problems.
+- The proof check caches `git patch-id` results per code repository in `<git common dir>/worktrack-patch-ids.json`
+  (keyed by the integration target's head; later runs scan only the commits added since). It is local, never in the store.
 
 ### 15.17 Remote artifacts, metric keys, external refs
 

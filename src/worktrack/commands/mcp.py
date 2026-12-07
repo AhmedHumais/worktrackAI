@@ -54,7 +54,7 @@ TOOLS = {
         ("type", "opt", _STR, "measurement|test-run|benchmark|observation|log|review"), ("area", "opt", _STR, "evidence area"),
         ("metric", "rep", _STR, "K=V[unit], repeatable"), ("cond", "rep", _STR, "K=V condition, repeatable"),
         ("cmd", "opt", _STR, "the exact command"), ("script", "opt", _STR, "script path"),
-        ("artifact", "opt", _STR, "produced file or URL"), ("criterion", "opt", _STR, "criterion"),
+        ("artifact", "opt", _STR, "produced file or URL"), ("artifact-remote", "rep", _STR, "host:path[#sha256=<hex>] on another machine (never read)"), ("criterion", "opt", _STR, "criterion"),
         ("verdict", "opt", _STR, "pass|fail|info"), ("result", "opt", _STR, "human-readable values"),
         ("caveat", "opt", _STR, "caveat"), ("series", "opt", _STR, "series"), ("baseline", "opt", _STR, "baseline record"),
         ("supersedes", "opt", _STR, "record this one corrects")]),
@@ -68,7 +68,8 @@ TOOLS = {
         ("area", "opt", _STR, "area"), ("parent", "opt", _STR, "parent id"), ("summary", "opt", _STR, "summary"),
         ("when", "rep", _STR, "close-when criterion, repeatable"), ("link", "opt", _STR, "link"),
         ("class", "opt", _STR, "class"), ("option", "bool", "boolean", "create in the pool"),
-        ("register", "bool", "boolean", "force the register"), ("blocked-by", "list", _STR, "ids this item waits for")]),
+        ("register", "bool", "boolean", "force the register"), ("blocked-by", "list", _STR, "ids this item waits for"),
+        ("new-group", "bool", "boolean", "allow a group that forks or resembles an existing one")]),
     "order": ("move an item in the queue (journalled)", [
         ("!id", "pos", _STR, "item id"), ("where", "pos", _STR, "up|down|top|bottom"),
         ("before", "opt", _STR, "place before this id"), ("after", "opt", _STR, "place after this id"),
