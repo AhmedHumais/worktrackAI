@@ -133,3 +133,21 @@ def test_stdout_only_json_and_eof(wk):
     assert len(lines) == 3
     for ln in lines:
         assert json.loads(ln)["jsonrpc"] == "2.0"
+
+
+def test_tool_schemas_match_cli_flags():
+    """Every MCP tool parameter maps to a real flag (or positional) of its CLI command, so schemas cannot drift."""
+    import argparse
+    from worktrack import cli
+    from worktrack.commands.mcp import TOOLS
+    sub = next(a for a in cli.build_parser()._actions if isinstance(a, argparse._SubParsersAction))
+    for tool, (_, params) in TOOLS.items():
+        sp = sub.choices[tool]
+        flags = {s for a in sp._actions for s in a.option_strings}
+        dests = {a.dest for a in sp._actions if not a.option_strings}
+        for name, kind, _, _ in params:
+            name = name.lstrip("!")
+            if kind in ("pos", "list_pos"):
+                assert name.replace("-", "_") in dests, (tool, name)
+            else:
+                assert f"--{name}" in flags, (tool, name)

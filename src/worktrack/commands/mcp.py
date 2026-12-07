@@ -65,7 +65,7 @@ TOOLS = {
         ("class", "opt", _STR, "class"), ("option", "bool", "boolean", "create in the pool"),
         ("register", "bool", "boolean", "force the register"), ("blocked-by", "list", _STR, "ids this item waits for")]),
     "order": ("move an item in the queue (journalled)", [
-        ("!id", "pos", _STR, "item id"), ("direction", "pos", _STR, "up|down|top|bottom"),
+        ("!id", "pos", _STR, "item id"), ("where", "pos", _STR, "up|down|top|bottom"),
         ("before", "opt", _STR, "place before this id"), ("after", "opt", _STR, "place after this id"),
         ("!why", "opt", _STR, "reason for the move")]),
 }

@@ -1,6 +1,9 @@
 {
   "name": "worktrack",
-  "owner": {"name": "AhmedHumais"},
+  "owner": {
+    "name": "AhmedHumais"
+  },
+  "description": "The worktrack plugin: plain-text work tracking (wk) for parallel agent sessions.",
   "plugins": [
     {
       "name": "worktrack",

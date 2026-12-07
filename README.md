@@ -93,6 +93,9 @@ wk close mp-7k2qf3 --reason done --proof trailer:main   # commit carrying 'Work:
 | `link` | link an item to a file span (--ref path[#anchor]) or to another item/group (--related) |
 | `unlink` | remove a ref or related link (needs --why) |
 | `measure` | log a measurement or piece of evidence as an append-only record, with its conditions |
+| `context` | budgeted context for an item, group:<g>, --topic or --path (no argument: the entry index) |
+| `mcp` | run the MCP server on stdio (the same commands as MCP tools and resources) |
+| `hooks` | agent hooks: run <event> (stdin JSON), install/uninstall --claude |
 
 Bare `wk` = `wk list`. Every command takes `--json`. Exit codes: 0 ok, 1 internal error, 2 usage, 3 not found,
 4 conflict (lock, claim, revision), 5 refused (a rule), 6 problems found (`check`, `fsck`).
@@ -117,6 +120,9 @@ prints; never grep or read .works files directly.
 
 Or without the plugin: `wk hooks install --claude` (project; add `--global` for all projects;
 `wk hooks uninstall --claude` removes only wk's entries) and `claude mcp add worktrack -- wk mcp`.
+Use one of the two, not both, or every hook runs twice. The plugin runs `wk` through `uvx` pinned to a release
+tag (override with `WK_TAG`), or a `wk` on `PATH` when `uvx` is missing; its hooks do nothing in a project
+without `.works/`.
 
 **Codex, Gemini CLI, Cursor** (no hooks; MCP server plus the AGENTS.md block above):
 

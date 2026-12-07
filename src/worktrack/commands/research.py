@@ -1,5 +1,5 @@
 """research commands (docs/FORMAT.md 15.4): wk verdict, wk evidence, wk reviewed; the Re-review section of wk now."""
-from ..card import LIVE_STATES
+from ..card import LIVE_STATES, POOL_STATES
 from ..cmdutil import card_write, check_rev, emit
 from ..store import Store, row_l0, short_group
 from ..util import CONFLICT, REFUSED, USAGE, WkError, short_ts
@@ -151,7 +151,8 @@ def cmd_reviewed(args):
 
 
 def now_sections(st, rows, t):
-    due = sorted((r for r in rows.values() if r["state"] in LIVE_STATES and r["review-due"]), key=lambda r: r["id"])
+    due = sorted((r for r in rows.values() if r["state"] in LIVE_STATES and r["state"] not in POOL_STATES
+                  and r["review-due"]), key=lambda r: r["id"])
     items = [{"id": r["id"], "title": r["title"], "state": r["state"], "kind": r["kind"],
               "group": short_group(r["group"]), "review_due": _pairs(r["review-due"])} for r in due]
     lines = [f"{row_l0(r)} · {r['review-due']}" for r in due]
