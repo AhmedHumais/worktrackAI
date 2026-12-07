@@ -9,7 +9,7 @@ import re
 import sys
 
 from . import __version__, checks, config, gitinfo, ids, journal
-from .card import CLOSED_STATES, LIVE_STATES, RECORD_STATE, SEP, Card, clean
+from .card import CLOSED_STATES, LIVE_STATES, POOL_STATES, RECORD_STATE, SEP, Card, clean
 from .store import WORKLIST, Store, fmt_rank, rank_key, row_l0, short_group
 from .util import (CONFLICT, INTERNAL, NOT_FOUND, OK, PROBLEMS, REFUSED, USAGE, WkError, iso, now, one_line,
                    parse_duration, parse_ts, tokens)
@@ -191,7 +191,8 @@ def cmd_now(args):
     st = Store.discover()
     t = now()
     rows = st.all_rows()
-    live = {k: r for k, r in rows.items() if r["state"] in LIVE_STATES}
+    live = {k: r for k, r in rows.items() if r["state"] in LIVE_STATES and r["state"] not in POOL_STATES}
+    pool = [r for r in rows.values() if r["state"] in POOL_STATES]  # options and shelved: not live work
     stale = checks.stale(st, rows, t)
     stale_ids = {p["id"] for p in stale}
     claimed = [r for r in live.values() if r["claim"] and r["id"] not in stale_ids]
@@ -207,8 +208,9 @@ def cmd_now(args):
                         "finish or park work before starting more")
         parked = sorted((r for r in live.values() if r["state"] == "parked"), key=lambda r: r["updated"])
         due = due + [r for r in parked if r not in due][:5]
-    counts = {s: sum(1 for r in live.values() if r["state"] == s) for s in LIVE_STATES}
+    counts = {s: sum(1 for r in live.values() if r["state"] == s) for s in LIVE_STATES if s not in POOL_STATES}
     counts["live"] = len(live)
+    counts["pool"] = len(pool)
     counts["worklist_lines"] = worklist_lines
     out = [f"# NOW · {st.cfg['project']['name']} · {iso(t)}"] + [f"! {w}" for w in warnings]
 
