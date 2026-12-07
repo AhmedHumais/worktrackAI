@@ -68,6 +68,15 @@ class Scan:
         return self._pids
 
 
+def revert_chain(reverts, sha):
+    """[R1, R2, ...]: R1 reverts sha, R2 reverts R1, ... (any depth; cycle-safe, one dict lookup per link)."""
+    chain, cur = [], sha
+    while cur in reverts and reverts[cur] not in chain:
+        cur = reverts[cur]
+        chain.append(cur)
+    return chain
+
+
 def classify(scan, sha, find_revert=True):
     """Status of one proof commit against the target:
     {"status": ok | equivalent | reverted | unmerged | missing, "sha": full sha, "by": commit that explains it}."""
@@ -86,12 +95,12 @@ def classify(scan, sha, find_revert=True):
         res = {"status": "equivalent", "sha": full, "by": eq}
         base = eq
     if find_revert:
-        rv = scan.reverts().get(base) or scan.reverts().get(full)
-        if not rv:
-            inv = patch_id(cwd, base, inverse=True)
-            hit = scan.pids().get(inv) if inv else None
-            if hit and hit != base and gitinfo.is_ancestor(cwd, base, hit):
-                rv = hit
-        if rv:
-            return {"status": "reverted", "sha": full, "by": rv}
+        chain = revert_chain(scan.reverts(), base) or revert_chain(scan.reverts(), full)
+        if chain:  # revert of a revert re-applies the change: an odd depth is reverted, an even one is present
+            rv = chain[-1] if len(chain) % 2 else None
+            return {"status": "reverted", "sha": full, "by": rv} if rv else res
+        inv = patch_id(cwd, base, inverse=True)
+        hit = scan.pids().get(inv) if inv else None
+        if hit and hit != base and gitinfo.is_ancestor(cwd, base, hit):
+            return {"status": "reverted", "sha": full, "by": hit}
     return res
