@@ -76,6 +76,7 @@ def check(st, t, hours=None):
                 problems += evidence_problems(st, c, key)
             if not c.live:
                 continue
+            problems += ref_problems(st, c, key)
             live += 1
             n = tokens(c.render())
             if n > b["card_tokens"]:
@@ -106,6 +107,25 @@ def check(st, t, hours=None):
     problems += stale(st, rows, t, hours)
     problems += orphan_worktrees(st, rows)
     return problems
+
+
+def ref_problems(st, c, key):
+    """Re-resolve the refs of a card (FORMAT 15.14): moved (fsck --repair), broken, missing file."""
+    if not c.fields.get("refs"):
+        return []
+    from .commands.links import ref_status, ref_text
+    out = []
+    for r, status, na in ref_status(st, c):
+        where = ref_text(r)
+        spec = f"{r['path']}#{r['anchor']}" if r["anchor"] else r["path"]
+        unlink = f"wk unlink {c.id} --ref \"{spec}\" --why \"<why>\"   (or: wk link {c.id} --ref \"<new path#anchor>\")"
+        if status == "moved":
+            out.append(_p("ref-moved", c.id, f"{where} moved to #{na}", "wk fsck --repair", key))
+        elif status == "broken":
+            out.append(_p("ref-broken", c.id, f"{where}: the anchored text is gone", unlink, key))
+        elif status == "missing":
+            out.append(_p("ref-missing-file", c.id, f"{where}: file not found in the code repository", unlink, key))
+    return out
 
 
 def _file_sha16(path):
@@ -285,6 +305,8 @@ def fsck(st, repair=False):
         problems.append(_p("works-stale", None, "WORKLIST.md does not match the group files", "wk fsck --repair"))
     if repair:
         repaired += _repair(st, sorted(set(keys) | rp_keys), rp, arch)
+        from .commands.links import relocate_refs
+        repaired += relocate_refs(st)
         remaining, _ = fsck(st, repair=False)
         return remaining, repaired
     return problems, repaired
