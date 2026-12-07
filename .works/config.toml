@@ -4,6 +4,7 @@ name = "worktrackAI"
 prefix = "wk"        # ids look like wk-7k2qf3
 id_min_len = 6
 default_group = "inbox"     # new items land here unless --group is given
+format = 2                  # store format; `wk fsck --repair` migrates older stores
 
 [kinds]
 items = ["work", "bug", "finding", "epic", "goal", "chore"]
@@ -30,3 +31,19 @@ default_wip = 1             # active items per lane; set a lane's own limit with
 [git]
 mode = "embedded"             # own: .works is its own repository; embedded: tracked by the code repository
 autocommit = false
+
+[sections]                  # sections a kind's card may have besides Summary/Close when/Resume/Log/Links
+idea = ["Abstract", "Value", "Open questions", "Caveats"]
+hypothesis = ["Claim", "Prediction", "Kill criterion", "Caveats", "Evidence"]
+experiment = ["Method", "Result"]
+finding = ["Result", "Caveats", "Implications"]
+evidence = ["Result", "Caveats", "Notes"]
+question = ["Caveats"]
+"*" = ["Caveats"]           # every other kind
+
+[scoring]
+formula = "ice"             # ice | rice | wsjf | an expression over value, odds, cost, info (advice only)
+
+[portfolio]
+explore_share = 0.2         # target share of explore items among active + queued
+resurface_days = 14         # options with info >= 4 untouched this long show in `wk now`

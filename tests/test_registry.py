@@ -39,7 +39,7 @@ def test_records_absent_from_work_views_and_refused(wk):
     assert rid in wk("ls", "--all").out
     for cmd in (("claim", rid), ("park", rid, "--resume", "r", "--until", "date:2030-01-01"),
                 ("close", rid, "--reason", "dropped", "--why", "x"), ("commit", rid),
-                ("order", rid, "top")):
+                ("order", rid, "top", "--why", "x")):
         assert wk(*cmd).code == 5, cmd
 
 

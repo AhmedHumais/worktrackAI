@@ -4,15 +4,15 @@
 ## ACTIVE
 
 ## QUEUE
-1. wk-f6w0wc · Sync with journal repair (AT23), collision check at sync · work
-2. wk-fbyfx5 · Claude Code plugin hooks: SessionStart prime, PreCompact checkpoint, Stop check · work
-3. wk-j8e669 · wk brief with a token budget (AT21) · work
-4. wk-s3dqb2 · Archive move and 4-line closed card on close; proof ancestry and patch-id checks · work
-5. wk-s819c1 · stale-resume check: branch commits newer than the last Resume write · work
-6. wk-zstd9k · wk trim (section overflow to a sidecar) and wk branches (branches with no card) · work
-7. wk-3hrpgq · Daily owner digest · work
-8. wk-85szsq · Choose a licence (pending owner decision) · work
-9. wk-hecv34 · Is SQLite search needed? Measure wk find at 10^5 cards · question
+1. [wk-f6w0wc](groups/phase2/backlog.md#L3-L12) · Sync with journal repair (AT23), collision check at sync · work
+2. [wk-fbyfx5](groups/phase2/backlog.md#L14-L23) · Claude Code plugin hooks: SessionStart prime, PreCompact checkpoint, Stop check · work
+3. [wk-j8e669](groups/phase2/backlog.md#L25-L34) · wk brief with a token budget (AT21) · work
+4. [wk-s3dqb2](groups/phase2/backlog.md#L36-L45) · Archive move and 4-line closed card on close; proof ancestry and patch-id checks · work
+5. [wk-s819c1](groups/phase2/backlog.md#L47-L56) · stale-resume check: branch commits newer than the last Resume write · work
+6. [wk-zstd9k](groups/phase2/backlog.md#L58-L67) · wk trim (section overflow to a sidecar) and wk branches (branches with no card) · work
+7. [wk-3hrpgq](groups/phase2/backlog.md#L69-L78) · Daily owner digest · work
+8. [wk-85szsq](groups/phase2/backlog.md#L80-L89) · Choose a licence (pending owner decision) · work
+9. [wk-hecv34](registers/question/search.md#L3-L12) · Is SQLite search needed? Measure wk find at 10^5 cards · question
 
 ## BLOCKED / PARKED
 

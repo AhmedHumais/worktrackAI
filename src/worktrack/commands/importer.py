@@ -22,6 +22,7 @@ except ImportError:
 
 SCORES = ("value", "odds", "cost", "info")
 PLAIN = ("title", "summary", "kind", "parent", "class", "id", "mode")
+EVIDENCE = ("etype", "targets", "metrics", "conditions", "method", "verdict", "series", "created", "criterion")
 MODES = ("explore", "exploit")
 SEP_CELL = re.compile(r"^:?-+:?$")
 STANDARD_SECTIONS = ["Summary", "Resume", "Links"]  # as `wk note --section` allows them
@@ -40,9 +41,10 @@ def _parse_map(spec, header):
         if col not in header:
             raise WkError(f"--map names column '{col}', not in the header", code=USAGE,
                           fix=f"use one of the columns: {', '.join(header)}")
-        if not (field in PLAIN or field in SCORES or field.startswith("section:") and len(field) > 8):
+        if not (field in PLAIN or field in EVIDENCE or field in SCORES or field.startswith("section:") and len(field) > 8):
             raise WkError(f"'{field}' is not a mappable field", code=USAGE,
-                          fix="use title, summary, kind, parent, value, odds, cost, info, mode, class, id or section:<Name>")
+                          fix="use title, summary, kind, parent, value, odds, cost, info, mode, class, id, section:<Name>; "
+                              "for --kind evidence also etype, targets, metrics, conditions, method, verdict, series, created, criterion")
         pairs.append((col, field))
     targets = [f for _, f in pairs]
     if "title" not in targets:
@@ -170,6 +172,12 @@ def cmd_import(args):
             fields["mode"] = vals["mode"]
         if vals.get("class"):
             fields["class"] = clean(vals["class"])
+        for k in EVIDENCE:
+            if vals.get(k):
+                if kind != "evidence":
+                    raise WkError(f"row {n}: field '{k}' is only for --kind evidence", code=USAGE,
+                                  fix="map it only when importing evidence records")
+                fields[k] = vals[k].replace(";", ",") if k == "targets" else vals[k]
         if vals.get("parent"):
             st.group_of(vals["parent"])  # NOT_FOUND with a fix when the parent is unknown
             fields["parent"] = vals["parent"]

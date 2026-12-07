@@ -145,12 +145,13 @@ def test_row_without_title_refused(repo, wk, tmp_path):
     assert _rows() == {}
 
 
-def test_evidence_kind_refused_without_registry(repo, wk, tmp_path):
-    path = _write(tmp_path, "e.csv", "Name,Kind\nmeasure one,evidence\n")
-    r = wk("import", path, "--map", "Name=title,Kind=kind")
-    assert r.code == 5, r
-    assert "evidence import needs the registry" in r.err
-    assert _rows() == {}
+def test_evidence_kind_imports_records_idempotently(repo, wk, tmp_path):
+    path = _write(tmp_path, "e.csv", "Name,Kind,T,M\nmeasure one,evidence,project,p50=5us\n")
+    code, d = wk.j("import", path, "--map", "Name=title,Kind=kind,T=targets,M=metrics")
+    assert code == 0, d
+    recs = list((wk.store / "evidence").rglob("*.md"))
+    assert recs and "measure one" in recs[0].read_text() and "source: e.csv#1" in recs[0].read_text()
+    assert wk.j("import", path, "--map", "Name=title,Kind=kind,T=targets,M=metrics")[1]["new"] == 0
 
 
 def test_group_option_places_items(repo, wk, tmp_path):
