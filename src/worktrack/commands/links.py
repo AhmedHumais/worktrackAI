@@ -11,7 +11,7 @@ from ..cmdutil import card_write, check_rev, emit
 from ..store import Store, short_group
 from ..util import NOT_FOUND, REFUSED, USAGE, WkError
 
-REF_RX = re.compile(r"\[([^\]]*)\]\(([^)#\s]*)(?:#([^)\s]*))?\)(?: h=([0-9a-f]{8}))?")
+REF_RX = re.compile(r"\[([^\]]*)\]\(([^)#\s]*)(?:#([^)\s]*))?\)(?: h=([0-9a-f]{8}))?( ext)?")
 RANGE_RX = re.compile(r"^L(\d+)(?:-L(\d+))?$")
 HEAD_RX = re.compile(r"^(#{1,6})\s+(.*?)\s*#*\s*$")
 ROLES = ["implements", "tests", "documents", "caused-by"]
@@ -20,13 +20,14 @@ ROLES = ["implements", "tests", "documents", "caused-by"]
 # --- refs: parse / render -------------------------------------------------------------------
 def parse_refs(value):
     """The `refs` line value -> [{label, path, anchor, h}] (anchor "" for the whole file, h None if absent)."""
-    return [{"label": m.group(1), "path": m.group(2), "anchor": m.group(3) or "", "h": m.group(4)}
+    return [{"label": m.group(1), "path": m.group(2), "anchor": m.group(3) or "", "h": m.group(4),
+             **({"ext": True} if m.group(5) else {})}
             for m in REF_RX.finditer(value or "")]
 
 
 def render_refs(refs):
     return "; ".join(f"[{r['label']}]({r['path']}{'#' + r['anchor'] if r['anchor'] else ''})"
-                     + (f" h={r['h']}" if r.get("h") else "") for r in refs)
+                     + (f" h={r['h']}" if r.get("h") else "") + (" ext" if r.get("ext") else "") for r in refs)
 
 
 def ref_text(ref):
@@ -104,9 +105,18 @@ def span(lines, anchor):
     return section_span(lines, anchor)
 
 
-def make_anchor_hash(code_root, path, anchor):
+def is_external(code_root, path):
+    """True for an absolute path or a path that leaves the code root (a sibling repository)."""
+    if os.path.isabs(path):
+        return True
+    root = os.path.realpath(code_root)
+    p = os.path.realpath(os.path.join(root, path))
+    return not (p == root or p.startswith(root + os.sep))
+
+
+def make_anchor_hash(code_root, path, anchor, ext=False):
     """h of the anchored span; raises WkError when the file or the anchor does not resolve."""
-    f = _file(code_root, path)
+    f = _file(code_root, path, ext)
     if f is None:
         raise WkError(f"{path}: not a file in the code repository", code=REFUSED,
                       fix="give the path relative to the code repository root of an existing file")
@@ -118,12 +128,14 @@ def make_anchor_hash(code_root, path, anchor):
     return _hash(lines[sp[0]:sp[1]])
 
 
-def _file(code_root, path):
-    if not code_root or not path or os.path.isabs(path):
+def _file(code_root, path, ext=False):
+    """The file of a ref. An internal ref must stay inside the code root; an external one (FORMAT 15.17)
+    may be absolute or outside it."""
+    if not code_root or not path or (os.path.isabs(path) and not ext):
         return None
     root = os.path.realpath(code_root)
     p = os.path.realpath(os.path.join(root, path))
-    if p != root and not p.startswith(root + os.sep):
+    if not ext and p != root and not p.startswith(root + os.sep):
         return None
     from pathlib import Path
     return Path(p) if os.path.isfile(p) else None
@@ -131,10 +143,12 @@ def _file(code_root, path):
 
 def resolve(code_root, ref):
     """Re-resolve one ref: (status, new_anchor or None, excerpt lines).
-    status: ok | moved (new_anchor is the relocated anchor) | broken | missing (file gone)."""
-    f = _file(code_root, ref["path"])
+    status: ok | moved (new_anchor is the relocated anchor) | broken | missing (file gone)
+    | unreachable (an external ref whose file is not here: info only)."""
+    ext = bool(ref.get("ext"))
+    f = _file(code_root, ref["path"], ext)
     if f is None:
-        return "missing", None, []
+        return ("unreachable" if ext else "missing"), None, []
     lines = read_lines(f)
     anchor, h = ref["anchor"], ref.get("h")
     sp = span(lines, anchor)
@@ -158,8 +172,8 @@ def resolve(code_root, ref):
     return "broken", None, []
 
 
-def _fresh_h(code_root, path, anchor):
-    f = _file(code_root, path)
+def _fresh_h(code_root, path, anchor, ext=False):
+    f = _file(code_root, path, ext)
     lines = read_lines(f)
     sp = span(lines, anchor)
     return _hash(lines[sp[0]:sp[1]])
@@ -198,9 +212,17 @@ def cmd_link(args):
                           fix="rename the file or link a neighbouring one")
         if anchor and not (RANGE_RX.match(anchor) or re.match(r"^[^\s)]+$", anchor)):
             raise WkError(f"anchor '{anchor}' is not valid", code=REFUSED, fix="use L<a>-L<b>, L<a> or a heading slug")
-        h = make_anchor_hash(st.code_root, path, anchor)
+        ext = False
+        if st.code_root and os.path.isabs(path):
+            real = os.path.realpath(path)
+            root = os.path.realpath(st.code_root)
+            if real == root or real.startswith(root + os.sep):
+                path = os.path.relpath(real, root)  # an absolute path inside the code root is stored relative
+        if st.code_root and is_external(st.code_root, path):
+            ext = True
+        h = make_anchor_hash(st.code_root, path, anchor, ext)
         label = clean(args.label or os.path.basename(path)).replace("]", ")")
-        new = {"label": label, "path": path, "anchor": anchor, "h": h}
+        new = {"label": label, "path": path, "anchor": anchor, "h": h, **({"ext": True} if ext else {})}
         key = "refs"
     else:
         tgt = args.related
@@ -311,7 +333,7 @@ def relocate_refs(st):
                         continue
                     old = r["anchor"]
                     r["anchor"] = na
-                    r["h"] = _fresh_h(st.code_root, r["path"], na)
+                    r["h"] = _fresh_h(st.code_root, r["path"], na, r.get("ext"))
                     notes.append(f"{r['path']}#{old} -> #{na}")
                 card.fields["refs"] = render_refs(refs)
                 why = "anchor relocated: " + "; ".join(notes)
@@ -323,7 +345,8 @@ def relocate_refs(st):
 def register(add):
     sp = add("link", cmd_link, "link an item to a file span (--ref path[#anchor]) or to another item/group (--related)")
     sp.add_argument("id")
-    sp.add_argument("--ref", help="path relative to the code repository root, with optional #L<a>-L<b>, #L<a> or #<heading-slug>")
+    sp.add_argument("--ref", help="path relative to the code repository root, with optional #L<a>-L<b>, #L<a> or #<heading-slug>; "
+                    "an absolute path or one outside the root (a sibling repository) is stored as written and flagged external")
     sp.add_argument("--label")
     sp.add_argument("--related", help="<id> or group:<g>")
     sp.add_argument("--role", help="implements | tests | documents | caused-by | free text")

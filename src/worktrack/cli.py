@@ -696,7 +696,7 @@ def cmd_check(args):
          "\n".join(f"{p['code']}: {p['msg']}\n  fix: {p['fix']}" for p in problems) or "check: ok")
     if args.json:
         pass
-    return PROBLEMS if problems else OK
+    return PROBLEMS if any(p.get("level") != "info" for p in problems) else OK
 
 
 def cmd_fsck(args):
