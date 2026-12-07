@@ -8,7 +8,8 @@ from pathlib import Path
 
 from ..cmdutil import emit, me
 from ..store import STORE_DIR, Store, rank_key
-from ..card import LIVE_STATES
+from ..card import LIVE_STATES, POOL_STATES
+from .. import gitinfo
 from ..util import USAGE, WkError
 
 BEGIN, END = "<!-- wk:begin -->", "<!-- wk:end -->"
@@ -54,21 +55,35 @@ def _text(data):
     return "\n".join(data["lines"] + data["more"])
 
 
+def active_item(st, cwd):
+    """The item this session works on: the live item whose `worktree` is the git toplevel of cwd (a claim records
+    it), else one claimed by me (WK_AGENT@writer), else by my agent name; active before other states, then rank."""
+    rows = [r for r in st.all_rows().values() if r["state"] in LIVE_STATES and r["state"] not in POOL_STATES]
+    top = gitinfo.toplevel(cwd) if cwd else None
+    real = os.path.realpath(top) if top else None
+    agent = os.environ.get("WK_AGENT")
+    for pick in (lambda r: real and r.get("worktree") and os.path.realpath(r["worktree"]) == real,
+                 lambda r: r["claim"] == me(st),
+                 lambda r: agent and r["claim"].partition("@")[0] == agent):
+        hits = sorted((r for r in rows if pick(r)), key=lambda r: (r["state"] != "active", rank_key(r), r["id"]))
+        if hits:
+            return hits[0]["id"]
+    return None
+
+
 def _run(ev, payload):
     from . import context
-    st = Store.discover(os.environ.get("CLAUDE_PROJECT_DIR") or payload.get("cwd") or None)
+    cwd = payload.get("cwd") or os.environ.get("CLAUDE_PROJECT_DIR") or os.getcwd()
+    st = Store.discover(cwd)
     if ev == "session-start":
-        mine = me(st)
-        rows = [r for r in st.all_rows().values() if r["claim"] == mine and r["state"] in LIVE_STATES]
-        rows.sort(key=lambda r: (rank_key(r), r["id"]))
-        text = _text(context.build(st, rows[0]["id"] if rows else None, budget=1500))
+        text = _text(context.build(st, active_item(st, cwd), budget=1500, link_base=cwd))
         if text:
             _out("SessionStart", text)
     elif ev == "post-tool":
         path = (payload.get("tool_input") or {}).get("file_path")
         if not path or STORE_DIR in Path(path).parts:
             return
-        text = _text(context.build(st, path=path, budget=150))
+        text = _text(context.build(st, path=path, budget=150, link_base=cwd))
         if text:
             _out("PostToolUse", text)
     elif ev == "stop":

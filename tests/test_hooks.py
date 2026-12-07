@@ -129,3 +129,27 @@ def test_check_mine(wk):
     allp = wk.j("check")[1]["problems"]
     mine = wk.j("check", "--mine")[1]["problems"]
     assert {p["id"] for p in allp} >= {a, b} and {p["id"] for p in mine} == {a}
+
+
+def test_session_start_in_linked_worktree_injects_its_item_with_resolvable_links(wk, tmp_path):
+    """The item claimed in a linked worktree is found by the hook's cwd (git toplevel -> card worktree), not by the
+    session's agent name; links in the injected text resolve from that cwd (the store is the main checkout's)."""
+    import os
+    import re
+    from conftest import git
+    other = new(wk, "Unrelated first item", "-g", "perf/startup")
+    a = new(wk, "Fix the worktree bug", "-g", "perf/startup", "--summary", "the substance of the item")
+    wt = tmp_path / "wt-a"
+    git(wk.root, "worktree", "add", "-q", "-b", "feat/a", str(wt))
+    env = {**os.environ, "WK_AGENT": "lead"}
+    p = subprocess.run([sys.executable, "-m", "worktrack", "claim", a], cwd=wt, env=env, capture_output=True, text=True)
+    assert p.returncode == 0, p.stderr
+    code, out = hook(wt, "session-start", {"cwd": str(wt), "source": "startup"}, env={"WK_AGENT": "someone-else"})
+    ctx = json.loads(out)["hookSpecificOutput"]["additionalContext"]
+    assert ctx.startswith(f"## {a} ") and "the substance of the item" in ctx and other not in ctx.split("\n")[0]
+    links = re.findall(r"\]\(([^)#]+)#", ctx)
+    assert links and all(os.path.isabs(x) and os.path.exists(x) for x in links)
+    code, out = hook(wk.root, "session-start", {"cwd": str(wk.root)}, env={"WK_AGENT": "someone-else"})
+    ctx = json.loads(out)["hookSpecificOutput"]["additionalContext"]
+    links = re.findall(r"\]\(([^)#]+)(?:#|\))", ctx)
+    assert links and all(not os.path.isabs(x) and (wk.root / x).exists() for x in links)

@@ -1,6 +1,9 @@
 """`wk context`: the budgeted read an agent starts from (docs/FORMAT.md 15.14). One call returns the item, its
 blockers, refs, governing links, children, evidence and siblings in priority order, never more than --budget
 tokens, each cut tier closed by a `more: wk <command>` pointer. Library entry point: build()."""
+import os
+import re
+
 from .. import index
 from ..card import LIVE_STATES, SEP
 from ..cmdutil import emit
@@ -9,13 +12,27 @@ from ..util import NOT_FOUND, USAGE, WkError, tokens
 from .links import parse_related, ref_status, ref_text
 
 DEFAULT_BUDGET = 1200
+LINK_RX = re.compile(r"\]\(([^)\s:]+\.md)(#[^)\s]*)?\)")
+
+
+def relink(text, root, base):
+    """Store-relative Markdown links (`[x](groups/a.md#L3-L9)`) re-based for a reader whose cwd is `base`: relative
+    when the store lies under base, else absolute (a linked worktree reading the main checkout's store)."""
+    root, base = os.path.realpath(root), os.path.realpath(base)
+    inside = root == base or root.startswith(base + os.sep)
+
+    def sub(m):
+        full = os.path.join(root, m.group(1))
+        p = os.path.relpath(full, base) if inside else full
+        return f"]({p.replace(os.sep, '/')}{m.group(2) or ''})"
+    return LINK_RX.sub(sub, text)
 
 
 class Pack:
     """Collects lines under a hard token budget; `more` pointers are reserved before a line is accepted."""
 
-    def __init__(self, budget):
-        self.budget, self.lines, self.more = budget, [], []
+    def __init__(self, budget, fix=None):
+        self.budget, self.lines, self.more, self.fix = budget, [], [], fix or (lambda s: s)
 
     def text(self, extra_lines=(), extra_more=()):
         return "\n".join(self.lines + list(extra_lines) + self.more + list(extra_more))
@@ -27,6 +44,7 @@ class Pack:
         """Add lines while they fit; at the first that does not, stop and add the pointer (if it fits)."""
         cut = False
         for ln in lines:
+            ln = self.fix(ln)
             if tokens(self.text([ln], [ptr])) <= self.budget:
                 self.lines.append(ln)
             else:
@@ -186,12 +204,13 @@ def _entry(st, pack):
     pack.tier(text.rstrip("\n").split("\n"), "more: wk ls")
 
 
-def build(st, target=None, topic=None, path=None, budget=DEFAULT_BUDGET):
+def build(st, target=None, topic=None, path=None, budget=DEFAULT_BUDGET, link_base=None):
     """{"target", "budget", "used", "lines", "more"}: the context for one item, group:<g>, --topic or --path;
-    none of them gives the INDEX.md entry view. `used` never exceeds `budget`."""
+    none of them gives the INDEX.md entry view. `used` never exceeds `budget`. With `link_base` (the reader's cwd)
+    the card links are re-based so they resolve from there; the budget is applied after re-basing."""
     if sum(x is not None for x in (target, topic, path)) > 1:
         raise WkError("give at most one of <id|group:g>, --topic, --path", code=USAGE, fix="wk context <id>")
-    pack, rows = Pack(int(budget)), st.all_rows()
+    pack, rows = Pack(int(budget), (lambda s: relink(s, st.root, link_base)) if link_base else None), st.all_rows()
     if target is not None and target.startswith("group:"):
         _group(st, pack, rows, target[6:])
     elif target is not None:
@@ -210,7 +229,7 @@ def build(st, target=None, topic=None, path=None, budget=DEFAULT_BUDGET):
 
 def cmd_context(args):
     st = Store.discover()
-    data = build(st, args.target, args.topic, args.path, args.budget)
+    data = build(st, args.target, args.topic, args.path, args.budget, link_base=os.getcwd())
     emit(args, data, "\n".join(data["lines"] + data["more"]) or "(nothing)")
 
 

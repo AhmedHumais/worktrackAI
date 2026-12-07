@@ -124,6 +124,11 @@ Use one of the two, not both, or every hook runs twice. The plugin runs `wk` thr
 tag (override with `WK_TAG`), or a `wk` on `PATH` when `uvx` is missing; its hooks do nothing in a project
 without `.works/`.
 
+Store discovery: `$WK_STORE`, else the nearest `.works/` at or above the working directory, else the main
+checkout's `.works/` when you run inside a linked git worktree, so every agent worktree shares one store. The
+session-start hook injects `wk context` of the item claimed in the session's worktree (else the item claimed by
+`WK_AGENT`, else the entry index); links in hook, MCP and `wk context` output resolve from the caller's directory.
+
 **Codex, Gemini CLI, Cursor** (no hooks; MCP server plus the AGENTS.md block above):
 
 ```json
