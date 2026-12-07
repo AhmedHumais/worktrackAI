@@ -5,6 +5,7 @@ from ..store import Store, rank_key, short_group
 
 DEFAULT_DEPTH = 6
 TREND_LEN = 5
+TREND_SCAN = 5000  # newest journal events per file the trend reads; older ones cannot reach the last 5 verdicts
 
 
 def _toks(s):
@@ -77,8 +78,9 @@ def cmd_tree(args):
 
 
 def _trends(st):
-    """{id: [confidence of each verdict event, oldest first]} from the whole journal ('-' if none)."""
-    evs = [e for e in journal.events(st.root) if e.get("id") and e.get("op") == "verdict"]
+    """{id: [confidence of each verdict event, oldest first]} from the newest TREND_SCAN events of each
+    journal file ('-' if none). Small journals are read whole, so their output is unchanged."""
+    evs = [e for e in journal.tail_events(st.root, TREND_SCAN) if e.get("id") and e.get("op") == "verdict"]
     evs.sort(key=lambda e: (e.get("ts", ""), int((e.get("fields") or {}).get("rev", 0) or 0)))
     out = {}
     for e in evs:
