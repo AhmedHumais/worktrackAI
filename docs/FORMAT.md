@@ -628,7 +628,7 @@ Commands:
   [--cond k=v]... [--cmd "<command>"] [--script <path>] [--artifact <path|url>]... [--criterion T]
   [--verdict pass|fail|info] [--result T] [--caveat T] [--series S] [--baseline ev-…]
   [--supersedes ev-…]` creates a record (op `measure`). Each target must exist (`project` and
-  `group:<g>` are always valid when the group exists). `--metric` keys are `[a-z0-9_.-]+`.
+  `group:<g>` are always valid when the group exists). `--metric` keys: see 15.17.
 - `wk evidence ls [--target X] [--series S] [--since D] [--project]`: L0 lines
   `<id> · <what> · <etype> · <verdict or -> · <metrics>` newest first.
 - `wk evidence show ev-…`: the record (alias of `wk show`).
@@ -705,3 +705,29 @@ Both keys are optional; a store without them behaves as before.
   (`wk mirror --show <path>`, then `wk mirror --force <path>`). A missing file is created.
   `wk mirror` regenerates all; `--add <path> "<view>"` and `--remove <path>` edit `config.toml` in place
   (comments kept). Mirrors never commit anything.
+
+### 15.17 Remote artifacts, metric keys, external refs
+
+Additions to 15.13 and 15.14. All are optional markers: an older wk reads such stores unchanged.
+
+- `wk measure --artifact-remote host:path[#sha256=<16-64 hex>]` (repeatable) records a file that lives
+  on another machine. wk never reads it. It is stored in the `artifact` line as an entry
+  `remote://host:path unverified` (no hash given) or `remote://host:path claimed-sha256:<hex>` (the
+  hash is the claim of the writer, never checked locally). The `remote://` scheme makes an older wk
+  treat the entry as a URL (skipped). `path` holds no whitespace, `;` or `#`. `wk evidence ls` appends
+  `· unverified artifact` to such a record; `wk check` reports `artifact-unverified` at level `info`.
+  Local `--artifact` is unchanged.
+- Metric keys (`--metric key=value[unit]`) use exactly `A-Z a-z 0-9 _ . - /` (case kept, `/` allowed
+  for names like `val/loss`). Any other character is refused (exit 2) with the key, the allowed
+  charset and a fix line. A key never contains `=`, so the stored `metrics` line (pairs joined by one
+  space, key up to the first `=`) parses back unchanged. Replaces the `[a-z0-9_.-]+` of 15.13.
+- Problem levels: a problem may carry `"level": "info"` (JSON). It is listed by `wk check` but does
+  not make the exit code 6 (only problems without that level do).
+- `wk link --ref` accepts an absolute path or a path outside the code root (a sibling repository).
+  It is stored as written and followed by ` ext` after the hash:
+  `[notes](/srv/other/notes.md#L2-L9) h=1a2b3c4d ext` (an older wk ignores the marker and sees
+  the file as missing). An absolute path inside the code root is stored relative, without the marker;
+  paths inside the root behave exactly as in 15.14. The file must be reachable when linking (the hash
+  is made then). `wk check` resolves an external ref like any other (`ref-moved`, `ref-broken`,
+  `ref-missing-file` where the file exists); when the file is not reachable it reports
+  `ref-unreachable` at level `info`.

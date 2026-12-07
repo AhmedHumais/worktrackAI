@@ -13,8 +13,11 @@ from .util import atomic_write, iso, parse_ts, tokens
 SYNC_MARK = "[sync-conflict"  # `wk sync` puts this line between two kept versions of one free-text section
 
 
-def _p(code, cid, msg, fix, group=None):
-    return {"code": code, "id": cid, "msg": msg, "fix": fix, "group": short_group(group) if group else None}
+def _p(code, cid, msg, fix, group=None, level=None):
+    p = {"code": code, "id": cid, "msg": msg, "fix": fix, "group": short_group(group) if group else None}
+    if level:  # "info": reported, never counted by the exit code of `wk check`
+        p["level"] = level
+    return p
 
 
 def stale(st, rows, t, hours=None):
@@ -141,6 +144,9 @@ def ref_problems(st, c, key):
             out.append(_p("ref-moved", c.id, f"{where} moved to #{na}", "wk fsck --repair", key))
         elif status == "broken":
             out.append(_p("ref-broken", c.id, f"{where}: the anchored text is gone", unlink, key))
+        elif status == "unreachable":
+            out.append(_p("ref-unreachable", c.id, f"{where}: external file not reachable from here", unlink, key,
+                          level="info"))
         elif status == "missing":
             out.append(_p("ref-missing-file", c.id, f"{where}: file not found in the code repository", unlink, key))
     return out
@@ -172,6 +178,10 @@ def evidence_problems(st, c, key):
         m = re.match(r"^(.*?)(?: sha256:([0-9a-f]{16}))?(?: size:(\d+))?$", ent)
         path, want = m.group(1), m.group(2)
         if re.match(r"^[a-z][a-z0-9+.-]*://", path):
+            if path.startswith("remote://") and path.endswith(" unverified"):
+                out.append(_p("artifact-unverified", c.id, f"{c.id}: remote artifact {path[9:-11]} has no recorded hash",
+                              f"wk measure \"<what>\" --supersedes {c.id} --artifact-remote <host:path>#sha256=<hex> ...",
+                              key, level="info"))
             continue
         real = _local_path(st, path)
         if not os.path.exists(real):

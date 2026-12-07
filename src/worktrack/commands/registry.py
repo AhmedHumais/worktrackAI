@@ -20,7 +20,9 @@ from ..util import NOT_FOUND, REFUSED, USAGE, WkError, iso, now, one_line, parse
 
 ETYPES = ["measurement", "test-run", "benchmark", "observation", "log", "review"]
 VERDICTS = ["pass", "fail", "info"]
-KEY_RX = re.compile(r"^[a-z0-9_.-]+$")
+KEY_RX = re.compile(r"^[A-Za-z0-9_./-]+$")
+KEY_CHARSET = "A-Z a-z 0-9 _ . - /"
+REMOTE_RX = re.compile(r"^([^\s:;/#=]+):([^\s;#]+)$")
 COND_KEY_RX = re.compile(r"^[A-Za-z0-9_.-]+$")
 METRIC_RX = re.compile(r"^(-?\d+(?:\.\d+)?(?:[eE][-+]?\d+)?)([A-Za-z%µμ°]*(?:/[A-Za-z]+)?)$")
 IGNORED_CONDS = ("date", "by", "commit", "dirty")  # a differing value of these never makes records incomparable
@@ -92,6 +94,19 @@ def _artifact_entry(st, spec):
     if os.path.isfile(real):
         return f"{path} sha256:{_file_sha16(real)} size:{os.path.getsize(real)}"
     return path
+
+
+def _remote_entry(spec):
+    """`host:path[#sha256=<hex>]` -> `remote://host:path unverified` or `remote://host:path claimed-sha256:<hex>`.
+    The scheme makes older wk versions treat it as a URL (never read, never an error)."""
+    fix = "wk measure ... --artifact-remote <host>:<path>[#sha256=<hex>]"
+    loc, sep, h = str(spec).partition("#")
+    m = REMOTE_RX.match(loc)
+    if not m or (sep and not re.match(r"^sha256=[0-9A-Fa-f]{16,64}$", h)):
+        raise WkError(f"remote artifact '{spec}' is not host:path[#sha256=<16-64 hex>] (no spaces, ';' or '#' in the path)",
+                      code=REFUSED, fix=fix)
+    base = f"remote://{m.group(1)}:{m.group(2)}"
+    return f"{base} claimed-sha256:{h[7:].lower()}" if sep else f"{base} unverified"
 
 
 def auto_conditions(st, t):
@@ -189,8 +204,12 @@ def create_record(st, what, fields, sections=None, auto=True):
     mparts = []
     for m in metrics:
         k, v = _split_kv(m, "metric", mfix)
-        if not KEY_RX.match(k) or " " in v:
-            raise WkError(f"bad metric '{m}' (key [a-z0-9_.-]+, no spaces in the value)", code=REFUSED, fix=mfix)
+        if not KEY_RX.match(k):
+            bad = "".join(dict.fromkeys(ch for ch in k if not KEY_RX.match(ch)))
+            raise WkError(f"bad metric key '{k}' (not allowed: {bad!r}; allowed characters: {KEY_CHARSET}, no spaces)",
+                          code=REFUSED, fix=f"rename the key to use only {KEY_CHARSET}: " + mfix)
+        if " " in v:
+            raise WkError(f"bad metric '{m}' (key '{k}': no spaces in the value)", code=REFUSED, fix=mfix)
         mparts.append(f"{k}={v}")
     captured = auto_conditions(st, t) if auto else {}
     user = f.get("conditions") or {}
@@ -210,6 +229,7 @@ def create_record(st, what, fields, sections=None, auto=True):
             raise WkError(f"script {f['script']} is not a file", code=REFUSED, fix="pass the path of the script that was run")
         script = f"{_stored_path(st, f['script'])}@sha256:{_file_sha16(real)}"
     arts = [_artifact_entry(st, a) for a in f.get("artifacts") or []]
+    arts += [_remote_entry(a) for a in f.get("remote_artifacts") or []]
     key = st.evidence_key(f.get("area"), t)
     existing = st.all_ids()
     with st.write([key], "measure") as tx:
@@ -238,7 +258,7 @@ def cmd_measure(args):
     fields = {"etype": args.type, "area": args.area, "targets": args.targets, "series": args.series,
               "baseline": args.baseline, "supersedes": args.supersedes, "metrics": args.metric or [],
               "criterion": args.criterion, "verdict": args.verdict, "conditions": args.cond or [],
-              "method": args.cmd, "script": args.script, "artifacts": args.artifact or []}
+              "method": args.cmd, "script": args.script, "artifacts": args.artifact or [], "remote_artifacts": args.artifact_remote or []}
     secs = {"Result": args.result or "", "Caveats": args.caveat or ""}
     c, key, (s, e) = create_record(st, args.what, fields, secs, auto=True)
     emit(args, {"id": c.id, "group": key, "file": st.rel(key), "range": [s, e], "verdict": c.fields["verdict"],
@@ -250,12 +270,14 @@ def cmd_measure(args):
 def _item(c, key, sup):
     f = c.fields
     return {"id": c.id, "what": c.title, "etype": f.get("etype", ""), "verdict": f.get("verdict", ""),
-            "metrics": f.get("metrics", ""), "targets": _targets_of(c), "series": f.get("series", ""),
+            "metrics": f.get("metrics", ""), "unverified": "unverified" in f.get("artifact", "").split(), "targets": _targets_of(c), "series": f.get("series", ""),
             "group": key, "created": f.get("created", ""), "superseded_by": sup.get(c.id, [])}
 
 
 def _line(it):
     s = f"{it['id']} · {it['what']} · {it['etype']} · {it['verdict'] or '-'} · {it['metrics'] or '-'}"
+    if it.get("unverified"):
+        s += " · unverified artifact"
     if it["superseded_by"]:
         s += f" · superseded by {', '.join(it['superseded_by'])}"
     return s
@@ -405,11 +427,13 @@ def register(add):
     sp.add_argument("--targets", nargs="+", required=True, metavar="T", help="item ids, group:<g>, project")
     sp.add_argument("--type", choices=ETYPES, default="measurement")
     sp.add_argument("--area", "-a", help="evidence/<area>/<YYYY-MM>.md (default general)")
-    sp.add_argument("--metric", action="append", metavar="K=V", help="key=value[unit], repeatable")
+    sp.add_argument("--metric", action="append", metavar="K=V", help="key=value[unit], repeatable; key characters: " + KEY_CHARSET)
     sp.add_argument("--cond", action="append", metavar="K=V", help="a condition beyond the auto-captured ones")
     sp.add_argument("--cmd", help="the exact command that produced it")
     sp.add_argument("--script", help="path of the script that was run (stored with its hash)")
     sp.add_argument("--artifact", action="append", metavar="PATH|URL", help="a produced file (hashed) or URL")
+    sp.add_argument("--artifact-remote", action="append", metavar="HOST:PATH[#sha256=HEX]",
+                    help="a file on another machine: stored verbatim, never read; without #sha256= it is flagged unverified")
     sp.add_argument("--criterion")
     sp.add_argument("--verdict", choices=VERDICTS, default="info")
     sp.add_argument("--result", help="human-readable values (Result section)")
