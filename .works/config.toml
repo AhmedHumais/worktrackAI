@@ -1,0 +1,32 @@
+# worktrack store configuration (see docs/FORMAT.md)
+[project]
+name = "worktrackAI"
+prefix = "wk"        # ids look like wk-7k2qf3
+id_min_len = 6
+default_group = "inbox"     # new items land here unless --group is given
+
+[kinds]
+items = ["work", "bug", "finding", "epic", "goal", "chore"]
+registers = ["question", "limit", "fact", "decision", "standing"]   # live in registers/<kind>/<area>.md
+
+[budgets]
+worklist_lines = 600        # WORKLIST.md lines before `wk now` warns
+queue_lines = 100           # QUEUE entries shown in WORKLIST.md
+group_cards = 40            # live cards per group file before a split is proposed
+group_kb = 60
+card_tokens = 1500          # one live card (tokens = characters / 4)
+summary_lines = 8
+resume_lines = 15
+log_entries = 10            # older entries stay in the journal
+brief_tokens = 4000
+
+[claims]
+lease_hours = 2
+stale_hours = 4             # a claimed card with no event for this long is stale
+
+[lanes]
+default_wip = 1             # active items per lane; set a lane's own limit with: <lane> = N
+
+[git]
+mode = "embedded"             # own: .works is its own repository; embedded: tracked by the code repository
+autocommit = false
