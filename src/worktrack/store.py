@@ -24,7 +24,10 @@ from .util import (CONFLICT, NOT_FOUND, REFUSED, USAGE, WkError, atomic_write, c
 STORE_DIR = ".works"
 IDX_COLS = ["id", "start", "end", "rev", "state", "kind", "rank", "hash", "sechash", "parent", "claim",
             "lease", "resurface", "closed", "updated", "since", "branch", "lane", "worktree", "blocked-by",
-            "waits-on", "active", "reason", "prev-worktree", "next", "title"]
+            "waits-on", "active", "reason", "prev-worktree", "created", "parked", "mode", "value", "odds", "cost",
+            "info", "verdict", "confidence", "evidence", "review-due", "source", "archived", "next", "title"]
+IDX_VERSION = "2"
+FORMAT = 2  # store format: config.toml [project] format; journal events "v"
 WORKLIST = "WORKLIST.md"
 LEGACY_WORKLIST = "WORKS.md"
 GROUP_RX = re.compile(r"^[a-z0-9][a-z0-9._-]*(/[a-z0-9][a-z0-9._-]*){0,3}$")
@@ -40,6 +43,10 @@ class Store:
         self.root = Path(root)
         self.cwd = str(cwd or os.getcwd())
         self.cfg = config.load(self.root / "config.toml")
+        self.format = int(self.cfg["project"].get("format", 1))
+        if self.format > FORMAT:
+            raise WkError(f"store format {self.format} is newer than this wk (format {FORMAT})", code=REFUSED,
+                          fix="upgrade wk")
         top = gitinfo.toplevel(self.cwd)
         self.code_root = top
         self.writer = slug(os.environ.get("WK_WRITER") or
@@ -68,7 +75,7 @@ class Store:
                       fix="wk init --prefix <short-project-code>")
 
     @classmethod
-    def init(cls, cwd, prefix, name, mode="own"):
+    def init(cls, cwd, prefix, name, mode="own", profile="both"):
         base = Path(gitinfo.toplevel(str(cwd)) or cwd)
         root = base / STORE_DIR
         if (root / "config.toml").exists():
@@ -77,7 +84,7 @@ class Store:
             raise WkError(f"bad prefix '{prefix}'", code=USAGE, fix="wk init --prefix ab   (1-8 lower-case letters/digits)")
         for d in ["groups", "registers", "journal"]:
             (root / d).mkdir(parents=True, exist_ok=True)
-        atomic_write(root / "config.toml", config.render(name, prefix, mode))
+        atomic_write(root / "config.toml", config.render(name, prefix, mode, profile))
         atomic_write(root / ".gitignore", GITIGNORE)
         st = cls(root, cwd)
         st.regen_works()
@@ -147,7 +154,9 @@ class Store:
             lines = self.idx_path(key).read_text(encoding="utf-8").split("\n")
         except FileNotFoundError:
             return None, {}
-        head = dict(kv.split("=", 1) for kv in lines[0].split()[3:]) if lines and lines[0].startswith("# wk-idx") else {}
+        if not lines or lines[0].split()[:3] != ["#", "wk-idx", IDX_VERSION]:
+            return None, {}  # missing, foreign or an older version: rebuilt from the group file
+        head = dict(kv.split("=", 1) for kv in lines[0].split()[3:])
         rows = {}
         for ln in lines[2:]:  # line 1: header, line 2: column names
             if not ln or ln.startswith("#"):
@@ -172,6 +181,9 @@ class Store:
                           "worktree": f.get("worktree", ""), "blocked-by": f.get("blocked-by", ""),
                           "waits-on": f.get("waits-on", ""), "active": f.get("active", ""),
                           "reason": f.get("reason", ""), "prev-worktree": f.get("prev-worktree", ""),
+                          **{k: f.get(k, "") for k in ("created", "parked", "mode", "value", "odds", "cost", "info",
+                                                       "verdict", "confidence", "evidence", "review-due", "source",
+                                                       "archived")},
                           "next": clean(c.sections.get("Resume", "").strip().split("\n")[0])[:160],
                           "title": c.title}
         return rows
@@ -179,7 +191,7 @@ class Store:
     def write_idx(self, key, g, text):
         p = self.group_path(key)
         stt = p.stat()
-        head = f"# wk-idx 1 size={stt.st_size} mtime={stt.st_mtime_ns} sha={sha(text, 16)}"
+        head = f"# wk-idx {IDX_VERSION} size={stt.st_size} mtime={stt.st_mtime_ns} sha={sha(text, 16)}"
         rows = self.idx_rows(g)
         body = ["\t".join(r[c].replace("\t", " ") for c in IDX_COLS) for r in rows.values()]
         atomic_write(self.idx_path(key), "\n".join([head, "\t".join(IDX_COLS)] + body) + "\n", durable=False)
@@ -232,6 +244,9 @@ class Store:
     # --- writing --------------------------------------------------------------------
     @contextmanager
     def write(self, keys, op, repair=False):
+        if self.format < FORMAT and not repair:
+            raise WkError(f"store format {self.format} must be migrated to format {FORMAT} before writing",
+                          code=REFUSED, fix="wk fsck --repair   (migrates the store; nothing is lost)")
         tx = Tx(self, sorted(set(keys)), op, repair)
         try:
             tx.begin()
@@ -283,9 +298,9 @@ class Store:
                            + f" · next: {r['next'] or '(no Resume)'}")
         out.append("")
         out.append("## QUEUE")
-        queue = sorted((r for r in live if r["state"] == "open"), key=rank_key)
+        queue = sorted((r for r in live if r["state"] in ("open", "regressed")), key=rank_key)
         for n, r in enumerate(queue[:qmax], 1):
-            out.append(f"{n}. {r['id']} · {r['title']} · {r['kind']}" + (f" · lane {r['lane']}" if r["lane"] else "")
+            out.append(f"{n}. {r['id']} · {r['title']} · {r['kind']}" + (" · REGRESSED" if r["state"] == "regressed" else "") + (f" · lane {r['lane']}" if r["lane"] else "")
                        + (f" · blocked-by {r['blocked-by']}" if r["blocked-by"] else "")
                        + (f" · was in {r['prev-worktree']}" if r.get("prev-worktree") else ""))
         if len(queue) > qmax:
@@ -372,7 +387,7 @@ class Tx:
         self.damaged = []  # (key, cid) with structured hand edits (repair mode only)
 
     def _event(self, **kw):
-        ev = {"v": 1, "txn": self.txn, "ts": iso(self.t), "writer": self.st.writer, "session": self.st.session,
+        ev = {"v": FORMAT, "txn": self.txn, "ts": iso(self.t), "writer": self.st.writer, "session": self.st.session,
               "agent": self.st.agent}
         ev.update(kw)
         return ev
@@ -459,9 +474,11 @@ class Tx:
             row = rows.get(c.id)
             if not row or row["rev"] != str(c.rev) or row["sechash"] == c.section_hashes():
                 continue
-            old, new = row["sechash"].split(","), c.section_hashes().split(",")
-            changed = {s: c.sections.get(s, "") for n, s in enumerate(FREE_SECTIONS)
-                       if n >= len(old) or old[n] != new[n]}
+            old = dict(x.split("=", 1) for x in row["sechash"].split("|") if "=" in x)
+            new = dict(x.split("=", 1) for x in c.section_hashes().split("|") if "=" in x)
+            secs = c.section_map()
+            changed = {s: secs.get(s, "") for s in list(new) + [s for s in old if s not in new]
+                       if old.get(s) != new.get(s)}
             fields = {k: v for k, v in c.fields.items() if k != "hash"}
             fields["rev"] = str(c.rev + 1)
             fields["updated"] = iso(self.t)
@@ -502,12 +519,16 @@ class Tx:
             fields["active"] = iso(self.t)  # the owner's own writes refresh last-active
         if orig is None:
             fields.setdefault("created", iso(self.t))
-        sections = {s: card.sections.get(s, "") for s in FREE_SECTIONS
-                    if orig is None or card.sections.get(s, "") != orig.sections.get(s, "")}
+        new_secs = card.section_map()
+        old_secs = orig.section_map() if orig is not None else {}
+        sections = {s: t for s, t in new_secs.items() if orig is None or t != old_secs.get(s, "")}
+        sections.update({s: "" for s in old_secs if s not in new_secs})
         if orig is not None and "Log" in sections and card.sections.get("Log") == orig.sections.get("Log"):
             sections.pop("Log")
         b = self.st.cfg["budgets"]
-        for s, limit in (("Summary", b["summary_lines"]), ("Resume", b["resume_lines"])):
+        limits = [("Summary", b["summary_lines"]), ("Resume", b["resume_lines"])]
+        limits += [(s, b["section_lines"]) for s in sections if s not in FREE_SECTIONS and s != "Evidence"]
+        for s, limit in limits:
             if s in sections and len(sections[s].split("\n")) > limit and op != "absorb":
                 raise WkError(f"{card.id}: {s} would have {len(sections[s].splitlines())} lines (budget {limit})",
                               code=REFUSED, fix=f"shorten it to {limit} lines; put detail in a linked item or note")

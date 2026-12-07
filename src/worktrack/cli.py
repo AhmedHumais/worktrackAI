@@ -14,100 +14,9 @@ from .store import WORKLIST, Store, fmt_rank, rank_key, row_l0, short_group
 from .util import (CONFLICT, INTERNAL, NOT_FOUND, OK, PROBLEMS, REFUSED, USAGE, WkError, iso, now, one_line,
                    parse_duration, parse_ts, tokens)
 
-PROOF_TYPES = "commit:<sha> | trailer:<ref> | test:<result-file> | bench:<id> | unverified:<text>"
-TRIGGER_HELP = "date:YYYY-MM-DD | after:<id> | event:<text>"
-
-
-# --- helpers ----------------------------------------------------------------------------
-def card_write(st, cid, op, fn):
-    """Run fn(tx, card) inside a transaction on the card's group (retrying if the card moved)."""
-    for _ in range(3):
-        key = st.group_of(cid)
-        with st.write([key], op) as tx:
-            if tx.key_of(cid) is None:
-                continue
-            return fn(tx, tx.card(cid))
-    raise WkError(f"{cid} keeps moving between groups", code=CONFLICT, fix=f"wk show {cid}; then retry")
-
-
-def check_rev(card, if_rev):
-    if if_rev is not None and card.rev != if_rev:
-        raise WkError(f"{card.id} changed since you read it (rev {if_rev} -> {card.rev})", code=CONFLICT,
-                      fix=f"wk show {card.id} -l 2   (read rev {card.rev}, merge your change, retry with --if-rev {card.rev})")
-
-
-def me(st):
-    return f"{st.agent}@{st.writer}"
-
-
-def parse_proof(st, cid, spec):
-    typ, _, val = spec.partition(":")
-    val = val.strip()
-    fix = f"wk close {cid} --reason done --proof {PROOF_TYPES}"
-    if not val:
-        raise WkError(f"proof '{spec}' has no value", code=REFUSED, fix=fix)
-    if typ == "commit":
-        full = gitinfo.resolve_commit(st.cwd, val)
-        if not full:
-            raise WkError(f"commit {val} not found in the code repository", code=REFUSED, fix=fix)
-        return f"commit:{full}"
-    if typ == "trailer":
-        found = gitinfo.trailers(st.cwd, val)
-        if found is None:
-            raise WkError(f"ref {val} not found in the code repository", code=REFUSED, fix=fix)
-        for c in found:
-            if cid in c["ids"]:
-                return f"commit:{c['commit']} via trailer"
-        raise WkError(f"no commit on {val} carries the trailer 'Work: {cid}'", code=REFUSED,
-                      fix=f"add the line 'Work: {cid}' to the commit message, or: wk close {cid} --reason done --proof commit:<sha>")
-    if typ == "test":
-        try:
-            with open(val, "rb") as f:
-                h = hashlib.sha256(f.read()).hexdigest()[:16]
-        except OSError:
-            raise WkError(f"test result file {val} not readable", code=REFUSED, fix=fix)
-        return f"test:sha256:{h}@{os.path.basename(val)}"
-    if typ == "bench":
-        return f"bench:{val}"
-    if typ == "unverified":
-        return f"unverified:{one_line(val, 200)}"
-    raise WkError(f"unknown proof type '{typ}'", code=REFUSED, fix=fix)
-
-
-def parse_trigger(st, cid, spec):
-    typ, _, val = spec.partition(":")
-    val = val.strip()
-    fix = f"wk park {cid} --until {TRIGGER_HELP}"
-    if typ == "date":
-        try:
-            dt.date.fromisoformat(val)
-        except ValueError:
-            raise WkError(f"bad date '{val}'", code=REFUSED, fix=fix)
-    elif typ == "after":
-        st.group_of(val)
-    elif typ != "event" or not val:
-        raise WkError(f"bad resurface trigger '{spec}'", code=REFUSED, fix=fix)
-    return f"{typ}:{one_line(val, 120)}"
-
-
-def trigger_due(rows, trig, t):
-    typ, _, val = trig.partition(":")
-    if typ == "date":
-        try:
-            return dt.date.fromisoformat(val) <= t.date()
-        except ValueError:
-            return False
-    if typ == "after":
-        r = rows.get(val)
-        return bool(r and r["state"] in CLOSED_STATES)
-    return False
-
-
-def emit(args, data, text):
-    if args.json:
-        print(json.dumps({"ok": True, **data}, ensure_ascii=False))
-    elif text is not None:
-        print(text.rstrip("\n"))
+from .cmdutil import (PROOF_TYPES, TRIGGER_HELP, card_write, check_rev, emit, me, parse_proof, parse_trigger,
+                      trigger_due)
+from . import commands
 
 
 # --- commands ---------------------------------------------------------------------------
@@ -127,9 +36,15 @@ def cmd_new(args):
     if kind not in kinds["items"] + kinds["registers"]:
         raise WkError(f"unknown kind '{kind}'", code=USAGE,
                       fix=f"use one of: {', '.join(kinds['items'] + kinds['registers'])}")
+    if args.option and args.blocked_by:
+        raise WkError("an option cannot be blocked yet", code=USAGE,
+                      fix="create the option, then after `wk commit`: wk block <id> --by <ids>")
+    if args.register and kind not in kinds["registers"]:
+        raise WkError(f"'{kind}' is not a register kind", code=USAGE, fix=f"use one of: {', '.join(kinds['registers'])}")
+    is_register = args.register or kind not in kinds["items"]  # an item kind of the same name wins
     if args.group:
         key = st.norm_group(args.group)
-    elif kind in kinds["registers"]:
+    elif is_register:
         key = st.register_key(kind, args.area)
     else:
         key = st.norm_group(args.area + "/" + st.cfg["project"]["default_group"] if args.area
@@ -143,7 +58,7 @@ def cmd_new(args):
         u, cid = ids.new_ulid_and_id(st.prefix, existing | {c.id for g in tx.groups.values() for c in g.cards},
                                      st.cfg["project"]["id_min_len"])
         card = Card(cid, clean(args.title))
-        card.fields.update({"state": "open", "kind": kind, "class": args.cls or "",
+        card.fields.update({"state": "option" if args.option else "open", "kind": kind, "class": args.cls or "",
                             "rank": st.next_rank(tx.groups[key]), "parent": args.parent or ""})
         if args.blocked_by:
             card.fields.update({"state": "blocked", "blocked-by": ",".join(args.blocked_by),
@@ -290,10 +205,17 @@ def cmd_now(args):
     block("Review / pending merge", review)
     block("Resurfacing", due)
     block("Open (top 10 by rank)", opn)
+    extra_json = {}
+    for mod in commands.modules():  # feature sections: (title, json key, [row dicts], [text lines])
+        for title, jkey, items, lines in (mod.now_sections(st, rows, t) if hasattr(mod, "now_sections") else []):
+            extra_json[jkey] = items
+            if lines:
+                out.append(f"## {title}")
+                out.extend(lines[:10])
     out.append(" · ".join(f"{k} {v}" for k, v in counts.items() if v))
     emit(args, {"stale": stale, "claimed": [_item(r) for r in claimed], "review": [_item(r) for r in review],
                 "due": [_item(r) for r in due], "open": [_item(r) for r in opn[:10]], "warnings": warnings,
-                "counts": counts}, "\n".join(out[:60]))
+                "counts": counts, **extra_json}, "\n".join(out[:60]))
 
 
 def cmd_claim(args):
@@ -848,6 +770,8 @@ def build_parser():
     sp.add_argument("--when", "-w", action="append", help="a close-when criterion (repeatable)")
     sp.add_argument("--link", action="append")
     sp.add_argument("--class", dest="cls")
+    sp.add_argument("--option", action="store_true", help="create it in the pool (state option, not in the queue)")
+    sp.add_argument("--register", action="store_true", help="force the register when a kind is both an item and a register")
     sp.add_argument("--blocked-by", nargs="+", help="ids this new item waits for")
 
     sp = add("show", cmd_show, "show a card at a reading tier: -l 0 line, 1 head, 2 full card")
@@ -976,6 +900,8 @@ def build_parser():
     sp = add("trailers", cmd_trailers, "list commits carrying 'Work: <id>' trailers")
     sp.add_argument("ref", nargs="?", default="HEAD")
     sp.add_argument("--max", type=int, default=5000)
+    for mod in commands.modules():  # one module per feature area; each adds its own commands
+        mod.register(add)
     return p
 
 

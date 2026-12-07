@@ -387,3 +387,197 @@ refusal carries a `fix` that is the exact command to run next.
 - **`wk reassign <id> --lane L --why <why>`** of an *active* item needs `--resume "<...>"`, or a Resume written since the claim. It records `prev-worktree: <path> @ <branch>`, and the QUEUE line shows `was in <path> @ <branch>`.
 - **`orphan-worktree`:** a linked git worktree is an orphan only when no live card (active, parked, blocked or queued) names it in `worktree` or `prev-worktree`.
 - **Timestamps** in WORKLIST.md carry `Z` (UTC). **Durations** (`--lease`) accept `s`, `m`, `h` and `d`.
+
+## 15. Format 2 (pool, research, scoring, archive)
+
+Format 2 is a superset of format 1: every format-1 card is a valid format-2 card. Markers:
+`config.toml [project] format = 2`, journal events `"v": 2`, `.idx` header `wk-idx 2` (an `.idx` of
+another version is ignored and rebuilt). A store whose config has no `format` line is format 1: `wk`
+reads it but refuses to write (exit 5, fix `wk fsck --repair`). `wk fsck` reports `format-old`;
+`wk fsck --repair` migrates: it inserts `format = 2` under `[project]`, appends the tables
+`[sections]`, `[scoring]`, `[portfolio]` when missing, changes no existing line, and rebuilds every
+`.idx`. A store with a format newer than the program is refused (exit 5, fix `upgrade wk`).
+
+### 15.1 States
+
+Live states are now `open`, `active`, `review`, `pending-merge`, `parked`, `blocked`, `regressed`,
+`option`, `shelved`. Closed states are unchanged.
+
+- `option`: in the pool, upstream of the commitment point. Never in WORKLIST.md, never claimable
+  (`wk claim` refuses, exit 5, fix `wk commit <id>`), not counted in any WIP or queue.
+- `shelved`: an option set aside with a resurface trigger. Never in WORKLIST.md. Keeps every section.
+- `regressed`: a done item whose proof was reverted (wave 2 sets it). Shown in the WORKLIST QUEUE
+  with `· REGRESSED`; claimable like `open`.
+
+Transitions (every one is a journalled event; `--why` is stored as the event's `why` and in the
+log line):
+
+| Command | From | To | Needs |
+|---|---|---|---|
+| `wk new --option ...` / `wk idea "<title>" [--abstract T]` | - | `option` | `wk idea` = `wk new --option --kind idea` |
+| `wk commit <id> [--lane L] [--why T]` | `option`, `shelved` | `open` | gets a fresh bottom-of-queue rank unless it has one |
+| `wk park <id> --until <trigger> --caveats T` on an option | `option` | `shelved` | a trigger; `--caveats` unless the card's Caveats section is non-empty; no Resume needed |
+| `wk reopen <id> --why T` | `shelved` | `option` | |
+| `wk reopen <id> --why T` | closed | `open` (or `option` if it was closed from the pool) | restores the full card from the archive |
+| `wk close <id> --reason dropped --why T` | any live | `dropped` | shrinks like any close (15.6) |
+
+### 15.2 New structured keys and the layout
+
+| Line | Keys |
+|---|---|
+| 1 | `state`, `kind`, `class`, `mode`, `rank`, `rev`, `hash` |
+| 2 | `parent`, `blocked-by` |
+| 3 | `lane`, `claim`, `since`, `active`, `lease` |
+| 4 | `worktree`, `branch`, `prev-worktree` |
+| 5 | `resurface`, `reason`, `waits-on`, `parked` |
+| 6 | `verdict`, `confidence`, `evidence`, `review-due` |
+| 7 | `value`, `odds`, `cost`, `info` |
+| 8 | `closed`, `by`, `proof`, `proof-checked`, `archived` |
+| 9 | `learned` |
+| 10 | `source`, `aliases` |
+| 11 | `created`, `updated`, `resumed` |
+
+- `mode`: `explore` or `exploit` (W1-5).
+- `parked`: UTC time of the last park or shelve (used by `area:` triggers; for cards without it,
+  `updated` stands in).
+- `verdict`: `open|supported|refuted|inconclusive` (kind `hypothesis` only). `confidence`: integer
+  0-100, the belief that the claim holds, set only together with a verdict.
+- `evidence`: comma-separated `+<finding-id>` (for) and `-<finding-id>` (against), in order of
+  recording, no duplicates of the same sign and id.
+- `review-due`: comma-separated `<cause> <id>` pairs, causes `evidence` (evidence was recorded on a
+  hypothesis this item depends on), `verdict` (that hypothesis's verdict changed) and `area` (a
+  finding in a watched area). Example `review-due: evidence mp-4d8e2b, verdict mp-77aa01`.
+- `value`, `odds`, `cost`, `info`: integers 1-5, all optional. `odds` is the chance the item works
+  (the ICE/RICE "confidence"; it is named `odds` so it never clashes with the verdict `confidence`).
+- `proof-checked`: UTC time of the last proof re-check (wave 2). `archived`: the archive file path
+  of a shrunk closed card, relative to the store (`archive/2026/groups/perf/startup.md`).
+- `source`: `<file basename>#<row id>` of an import (W1-8). `aliases`: comma-separated former ids
+  (wave 2 sync).
+
+### 15.3 Kind sections
+
+Besides `Summary`, `Close when`, `Resume`, `Log`, `Links`, a card may have the sections that
+`[sections]` lists for its kind (`"*"` for every other kind). Defaults:
+
+| Kind | Sections |
+|---|---|
+| `idea` | `Abstract`, `Value`, `Open questions`, `Caveats` |
+| `hypothesis` | `Claim`, `Prediction`, `Kill criterion`, `Caveats`, `Evidence` |
+| `experiment` | `Method`, `Result` |
+| `finding` | `Result`, `Caveats`, `Implications` |
+| `question`, others | `Caveats` |
+
+Kind sections are rendered after `Links`, in the order they were first written; hand-added unknown
+sections are kept as before. All of them are free text: a hand edit is absorbed (the `.idx`
+`sechash` column is now `Name=<6 hex>` pairs joined by `|`, for every free-text section). Budget:
+`[budgets] section_lines` (12) per section, refused on write; `Evidence` instead keeps its last
+`evidence_entries` (20) lines, older ones stay in the journal. An event's `sections` map may name any
+section; an empty text removes a non-standard section. An event with `"reset": true` replaces all
+sections and close-when lines with the ones it carries (shrink and restore).
+
+`wk note <id> --section <Name> "<text>"` appends a line to that section (`--replace` replaces it).
+A section not allowed for the kind is refused (exit 5; the fix lists the allowed ones).
+
+Profiles: `wk init --profile software|research|both` (default `both`) writes `[kinds] items`:
+software `work bug finding epic goal chore`; research `goal idea question hypothesis experiment
+finding chore`; both the union. A kind in both `items` and `registers` (`question`) is an item;
+`wk new -k question --register` makes a register entry. A migrated store keeps its kinds: add
+`idea`, `hypothesis`, `experiment` (and `question` if wanted) to `[kinds] items` by hand.
+
+### 15.4 Verdicts, evidence, re-review
+
+- `wk verdict <hyp> <open|supported|refuted|inconclusive> --confidence N --why T` sets `verdict`
+  and `confidence` and appends to `Evidence`: `- <YYYY-MM-DD HH:MM> verdict <v> <N>: <why>`.
+  The journal event is op `verdict` with `why`. A refuted or inconclusive hypothesis stays live.
+- `wk evidence <hyp> --for|--against <finding-id> --why T` adds `+id`/`-id` to `evidence` and
+  appends `- <YYYY-MM-DD HH:MM> +<id>: <why>` (or `-<id>`). The finding must exist and be of kind
+  `finding`.
+- Both commands add `review-due` (`evidence <finding-id>` or `verdict <hyp-id>`) to every LIVE item
+  whose `parent`, `blocked-by` (or `depends-on`, an alias accepted on input only) names the
+  hypothesis, in the same transaction (journalled op `review-due` per item, `why` names the cause).
+  Duplicate pairs are not added twice.
+- `wk reviewed <id> --why T [--cause "<cause> <id>"]` clears one pair, or all without `--cause`.
+- `wk now` shows a section "Re-review" (json key `rereview`) with every live item that has
+  `review-due`.
+
+### 15.5 Triggers (added)
+
+| Trigger | Valid when | Due when |
+|---|---|---|
+| `area:<area>` | non-empty | a `finding` whose group's first path segment (or register area) is `<area>` was created or closed after the card's `parked` time |
+
+### 15.6 Shrink and archive on close
+
+Every close (`wk close`, `wk merged`) of an item writes, in the same transaction, the full card as
+it stood just before the close (with the close fields added) to `archive/<YYYY>/<group key>.md`
+(year of the close; same group-file format, one card per id, a later archive of the same id
+replaces the earlier one) and shrinks the card in its group file to:
+
+- keys: `state`, `kind`, `parent`, `closed`, `by`, `proof`, `learned`, `verdict`, `confidence`,
+  `evidence`, `source`, `archived`, `created`, `updated`, `rev`, `hash`;
+- sections: `Caveats` and `Abstract` when non-empty, nothing else.
+
+The close event carries `"reset": true` with the shrunk sections and `"archive": {"title", "fields",
+"sections", "when"}`, the full pre-shrink snapshot, so a journal replay rebuilds both files.
+Archive files are written under the group's lock. `wk show <id>` shows the shrunk card; `wk show
+<id> --full` shows the archived one. `wk reopen <id> --why T` restores the archived snapshot (event
+`reset: true`, op `reopen`), sets state `open` (or `option` when the pre-close state was `option` or
+`shelved`), clears `closed`, `archived` and `proof-checked`, and removes the id from the archive file.
+Live cards (including `parked`, `option`, `shelved`) never shrink. Closed format-1 cards are not
+shrunk retroactively.
+
+### 15.7 Scoring and ordering
+
+- `wk score <id> [--value N] [--odds N] [--cost N] [--info N] [--mode explore|exploit] --why T`
+  (op `score`).
+- `[scoring] formula`: `ice` = `value * odds * (6 - cost)`; `rice` = `value * odds * info / cost`;
+  `wsjf` = `(value + info) / cost`; or an expression over `value odds cost info` with `+ - * / ( )`,
+  numbers and `min max` (evaluated on a whitelisted AST; anything else is refused). A missing field
+  counts as 3. A card with none of the four has no score.
+- `wk rerank --suggest [--pool|--queue]` (default `--queue`) prints the moves that would sort the
+  scored items by score, highest first, each as `<id> <old position> -> <new position> (score S,
+  delta D)`; it changes nothing. `wk rerank --apply <ids...|all> --why T` applies them (op `order`,
+  one event per moved card, all with the same `why`). Unscored items keep their places.
+- `wk order` now requires `--why` (exit 2 without it).
+- `wk changes --since <YYYY-MM-DD|duration> [--id X]` lists, from the journal, every event that
+  changed `state`, `rank`, `verdict`, `confidence`, `lane`, `claim` or `review-due`, as
+  `<ts> <id> <op> <field>: <old> -> <new> · why: <why or "-">`.
+
+### 15.8 Portfolio
+
+`wk portfolio` counts `active` + `open` items by `mode` (no mode = `unset`) against
+`[portfolio] explore_share`, e.g. `explore 2/10 (20%, target 20%)`. `wk now` gains a section
+"Resurface (untouched options)" (json key `resurface_options`): options with `info >= 4` whose
+`updated` is older than `resurface_days`.
+
+### 15.9 Views
+
+- `wk pool [--area A] [--kind K] [--all]`: options by score (then rank), one line each:
+  `<id> · <title> · <kind> · score S · <mode> · <verdict>`; `--all` adds shelved ones with their
+  trigger.
+- `wk tree <id> [--depth N]`: the item and its descendants by `parent`, indented two spaces per
+  level, each line `<id> [<state>] <title> · <kind>` plus `· <verdict> <confidence>` for hypotheses;
+  at most `tree_lines` lines, then `… N more`.
+- `wk research [--area A]`: live and closed hypotheses: `<id> · <title> · <verdict> <confidence> ·
+  trend <c1>→<c2>→… · evidence +F/-A`, the trend from the journal's verdict events (last 5).
+
+### 15.10 Import
+
+`wk import <file.md|file.csv> --map "col=field,..." [--state option|open] [--group G] [--kind K]
+[--dry-run]`. CSV: the header row names the columns; Markdown: a pipe table (first table in the
+file). Mappable fields: `title` (required), `summary`, `kind`, `parent`, `value`, `odds`, `cost`,
+`info`, `mode`, `class`, `id` (the row id for `source`; default the 1-based row number) and
+`section:<Name>`. Each created card gets `source: <basename>#<row id>`; a row whose `source` already
+exists in the store is skipped (reported `skip`), so a re-run creates no duplicates. `--dry-run`
+prints `new|skip <source> <title>` and writes nothing. Default state `option`.
+
+### 15.11 The journal `why`
+
+Any event may carry `"why": "<text>"`. Commands that change state, priority, owner, verdict or
+review status record it there and in the log line. `wk changes` reads it.
+
+### 15.12 Lane lock
+
+Claims (and every command that moves an item into `active` or changes its `lane` while active)
+take the store-wide lock `lanes.lock` before the group lock and recount the lane's WIP from fresh
+rows while holding it, so two claims on different groups cannot both take the last slot.

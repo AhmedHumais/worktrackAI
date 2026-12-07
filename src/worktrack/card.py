@@ -20,17 +20,22 @@ from .util import sha
 SECTIONS = ["Summary", "Close when", "Resume", "Log", "Links"]
 FREE_SECTIONS = ["Summary", "Resume", "Log", "Links"]
 LAYOUT = [
-    ["state", "kind", "class", "rank", "rev", "hash"],
+    ["state", "kind", "class", "mode", "rank", "rev", "hash"],
     ["parent", "blocked-by"],
     ["lane", "claim", "since", "active", "lease"],
     ["worktree", "branch", "prev-worktree"],
-    ["resurface", "reason", "waits-on"],
-    ["closed", "by", "proof"],
+    ["resurface", "reason", "waits-on", "parked"],
+    ["verdict", "confidence", "evidence", "review-due"],
+    ["value", "odds", "cost", "info"],
+    ["closed", "by", "proof", "proof-checked", "archived"],
     ["learned"],
+    ["source", "aliases"],
     ["created", "updated", "resumed"],
 ]
 KNOWN = [k for line in LAYOUT for k in line]
-LIVE_STATES = ["open", "active", "review", "pending-merge", "parked", "blocked"]
+# option and shelved are the pool (upstream of the commitment point): live, never in WORKLIST.md.
+POOL_STATES = ["option", "shelved"]
+LIVE_STATES = ["open", "active", "review", "pending-merge", "parked", "blocked", "regressed"] + POOL_STATES
 CLOSED_STATES = ["done", "dropped", "superseded", "duplicate"]
 SEP = " · "
 HEAD_RX = re.compile(r"^## (\S+) · (.*)$")
@@ -80,8 +85,38 @@ class Card:
         f = {k: v for k, v in self.fields.items() if k != "hash"}
         return sha(json.dumps({"t": self.title, "f": f, "w": self.when}, sort_keys=True))
 
+    def section_map(self):
+        """{section name: text} for every free-text section: the standard ones, then the others in order."""
+        out = {s: self.sections.get(s, "") for s in FREE_SECTIONS}
+        for name, text in self.extra:
+            out[name] = text
+        return out
+
     def section_hashes(self):
-        return ",".join(sha(self.sections.get(s, ""), 6) for s in FREE_SECTIONS)
+        return "|".join(f"{name}={sha(text, 6)}" for name, text in self.section_map().items())
+
+    def get_section(self, name):
+        if name in FREE_SECTIONS:
+            return self.sections.get(name, "")
+        for n, text in self.extra:
+            if n == name:
+                return text
+        return ""
+
+    def set_section(self, name, text):
+        """Set a section; an empty text removes a non-standard section."""
+        if name in FREE_SECTIONS:
+            self.sections[name] = text
+            return
+        for i, (n, _) in enumerate(self.extra):
+            if n == name:
+                if text:
+                    self.extra[i] = (name, text)
+                else:
+                    del self.extra[i]
+                return
+        if text:
+            self.extra.append((name, text))
 
     # --- render / parse ------------------------------------------------------------
     def struct_lines(self):
@@ -190,12 +225,14 @@ def apply_event(card, ev, log_keep=10):
     """Apply one journal event to a card (None for `new`) and return the new card. Live writes and the
     journal replay in `wk fsck` both go through this function, so they cannot drift apart."""
     c = Card(ev["id"]) if card is None else card.copy()
+    if ev.get("reset"):  # shrink on close / restore on reopen: the event carries every section
+        c.sections = {s: "" for s in FREE_SECTIONS}
+        c.extra, c.when = [], []
     if "title" in ev:
         c.title = ev["title"]
     c.fields = {k: str(v) for k, v in ev["fields"].items()}
     for s, text in (ev.get("sections") or {}).items():
-        if s in FREE_SECTIONS:
-            c.sections[s] = text
+        c.set_section(s, text)
     if "when" in ev:
         c.when = [list(w) for w in ev["when"]]
     if ev.get("log"):
