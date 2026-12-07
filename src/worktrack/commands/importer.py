@@ -28,7 +28,36 @@ SEP_CELL = re.compile(r"^:?-+:?$")
 STANDARD_SECTIONS = ["Summary", "Resume", "Links"]  # as `wk note --section` allows them
 
 
-def _parse_map(spec, header):
+def _allowed(cfg, kind):
+    """{'fields': [...], 'sections': [...]} that --map may name for one kind."""
+    fields = list(PLAIN) + list(SCORES) + (list(EVIDENCE) if kind == "evidence" else [])
+    secs = ([] if kind == "evidence" else list(dict.fromkeys(config.section_names(cfg, kind) + STANDARD_SECTIONS)))
+    return {"fields": fields, "sections": secs}
+
+
+def _allowed_text(cfg, kind):
+    a = _allowed(cfg, kind)
+    t = f"fields: {', '.join(a['fields'])}"
+    if a["sections"]:
+        t += f"; sections (as section:<Name>): {', '.join(a['sections'])}"
+    return t
+
+
+def _kind_list(cfg):
+    k = cfg["kinds"]
+    return list(k["items"]) + list(k["registers"]) + ["evidence"]
+
+
+def _canon(name, pool):
+    """The canonical spelling of name in pool, matched ignoring case and surrounding space; else name."""
+    n = name.strip().lower()
+    for x in pool:
+        if x.lower() == n:
+            return x
+    return name.strip()
+
+
+def _parse_map(spec, header, cfg=None, kind="work"):
     """'col=field,...' -> [(column, field)]; the field is a plain field, a score or 'section:<Name>'."""
     pairs = []
     for part in spec.split(","):
@@ -38,13 +67,22 @@ def _parse_map(spec, header):
             raise WkError(f"bad --map entry '{part.strip()}'", code=USAGE,
                           fix='use --map "col=field,..." e.g. --map "Name=title,Score=value"')
         col, field = (x.strip() for x in part.split("=", 1))
+        col = _canon(col, header) if col not in header else col
         if col not in header:
             raise WkError(f"--map names column '{col}', not in the header", code=USAGE,
                           fix=f"use one of the columns: {', '.join(header)}")
+        if field.lower().startswith("section:"):
+            name = field[8:].strip()
+            secs = _allowed(cfg, kind)["sections"] if cfg else []
+            field = "section:" + (_canon(name, secs) if name else "")
+        else:
+            field = _canon(field, PLAIN + EVIDENCE + SCORES)
         if not (field in PLAIN or field in EVIDENCE or field in SCORES or field.startswith("section:") and len(field) > 8):
-            raise WkError(f"'{field}' is not a mappable field", code=USAGE,
-                          fix="use title, summary, kind, parent, value, odds, cost, info, mode, class, id, section:<Name>; "
-                              "for --kind evidence also etype, targets, metrics, conditions, method, verdict, series, created, criterion")
+            allowed = _allowed_text(cfg, "evidence" if field in EVIDENCE else kind) if cfg else \
+                "title, summary, kind, parent, value, odds, cost, info, mode, class, id, section:<Name>"
+            raise WkError(f"column '{col}' is mapped to '{field}', which is not a mappable field (kind {kind}); "
+                          f"allowed {allowed}", code=USAGE,
+                          fix=f"map '{col}' to one of the allowed fields, or see: wk import --show-map-fields --kind {kind}")
         pairs.append((col, field))
     targets = [f for _, f in pairs]
     if "title" not in targets:
@@ -132,12 +170,28 @@ def _score(n, field, raw):
     return str(v)
 
 
+def cmd_show_map_fields(args, st):
+    cfg = st.cfg
+    kinds = [args.kind] if args.kind else _kind_list(cfg)
+    if args.kind and args.kind not in _kind_list(cfg):
+        raise WkError(f"unknown kind '{args.kind}'", code=USAGE, fix=f"use one of: {', '.join(_kind_list(cfg))}")
+    data = {k: _allowed(cfg, k) for k in kinds}
+    text = "\n".join(f"{k}: {_allowed_text(cfg, k)}" for k in kinds)
+    emit(args, data, text)
+
+
 def cmd_import(args):
     st = Store.discover()
     cfg = st.cfg
     kinds = cfg["kinds"]
+    if args.show_map_fields:
+        return cmd_show_map_fields(args, st)
+    args.kind = args.kind or "work"
+    if not args.file or not args.map:
+        raise WkError("import needs a file and --map", code=USAGE,
+                      fix='wk import <file.csv|file.md> --map "col=field,..."  (see: wk import --show-map-fields)')
     header, body = _read_table(args.file)
-    pairs = _parse_map(args.map, header)
+    pairs = _parse_map(args.map, header, cfg, args.kind)
     source_file = os.path.basename(args.file)
     rows = _rows(header, body, pairs)
     existing = {r.get("source") for r in st.all_rows().values() if r.get("source")}
@@ -175,8 +229,9 @@ def cmd_import(args):
         for k in EVIDENCE:
             if vals.get(k):
                 if kind != "evidence":
-                    raise WkError(f"row {n}: field '{k}' is only for --kind evidence", code=USAGE,
-                                  fix="map it only when importing evidence records")
+                    raise WkError(f"row {n}: field '{k}' is not allowed for kind {kind}; allowed {_allowed_text(cfg, kind)}",
+                                  code=USAGE,
+                                  fix=f"map '{k}' only when importing evidence records (--kind evidence), or see: wk import --show-map-fields --kind {kind}")
                 fields[k] = vals[k].replace(";", ",") if k == "targets" else vals[k]
         if vals.get("parent"):
             st.group_of(vals["parent"])  # NOT_FOUND with a fix when the parent is unknown
@@ -189,13 +244,15 @@ def cmd_import(args):
             if field.startswith("section:") and text:
                 name = field[len("section:"):]
                 if name not in allowed:
-                    raise WkError(f"row {n}: section '{name}' is not allowed for kind {kind}", code=REFUSED,
-                                  fix=f"map a section from: {', '.join(allowed)}")
+                    raise WkError(f"row {n}: section '{name}' is not allowed for kind {kind}; allowed {_allowed_text(cfg, kind)}",
+                                  code=REFUSED,
+                                  fix=f"map a section from: {', '.join(allowed)} (wk import --show-map-fields --kind {kind})")
                 sections[name] = text
         if kind == "evidence":
             key = None
         elif args.group:
             key = st.norm_group(args.group)
+            st.check_new_group(key, args.new_group)
         elif kind not in kinds["items"]:
             key = st.register_key(kind, None)
         else:
@@ -255,10 +312,17 @@ def cmd_import(args):
 
 def register(add):
     sp = add("import", cmd_import, "import rows of a CSV or Markdown table as items (source keeps re-runs idempotent)")
-    sp.add_argument("file", help="a .csv file (header row) or a .md file (its first pipe table)")
-    sp.add_argument("--map", required=True, dest="map",
+    sp.epilog = ("Allowed --map fields: title (required) summary kind parent value odds cost info mode class id, "
+                 "section:<Name> (Summary, Resume, Links and the kind's own sections); with --kind evidence also "
+                 "etype targets metrics conditions method verdict series created criterion. Field, section and "
+                 "column names are matched ignoring case and surrounding space. "
+                 "`wk import --show-map-fields [--kind K]` lists them per kind from this project's config.")
+    sp.add_argument("file", nargs="?", help="a .csv file (header row) or a .md file (its first pipe table)")
+    sp.add_argument("--show-map-fields", action="store_true", help="print the allowed fields and sections (per kind) and exit")
+    sp.add_argument("--new-group", action="store_true", help="allow --group to create a group that forks or resembles an existing one")
+    sp.add_argument("--map", dest="map",
                     help='"col=field,..."; fields: title (required) summary kind parent value odds cost info mode class id section:<Name>')
     sp.add_argument("--state", choices=["option", "open"], default="option", help="state of the new items (default option)")
     sp.add_argument("--group", "-g", help="group for every new item (default: the project's default group)")
-    sp.add_argument("--kind", "-k", default="work", help="kind when the map has no kind column (default work)")
+    sp.add_argument("--kind", "-k", default=None, help="kind when the map has no kind column (default work); with --show-map-fields: only this kind")
     sp.add_argument("--dry-run", action="store_true", help="print what would be created or skipped; write nothing")

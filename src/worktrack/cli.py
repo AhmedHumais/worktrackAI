@@ -64,6 +64,7 @@ def cmd_new(args):
     is_register = args.register or kind not in kinds["items"]  # an item kind of the same name wins
     if args.group:
         key = st.norm_group(args.group)
+        st.check_new_group(key, args.new_group)
     elif is_register:
         key = st.register_key(kind, args.area)
     else:
@@ -603,8 +604,9 @@ def cmd_note(args):
     emit(args, {"id": c.id, "rev": c.rev}, f"{c.id}: noted (rev {c.rev})")
 
 
-def _move(st, cids, dst, op):
+def _move(st, cids, dst, op, allow_new=False):
     dkey = st.norm_group(dst)
+    st.check_new_group(dkey, allow_new)
     moved = []
     for cid in cids:
         for _ in range(3):
@@ -624,7 +626,7 @@ def _move(st, cids, dst, op):
 
 def cmd_mv(args):
     st = Store.discover()
-    dkey, moved = _move(st, [args.id], args.group, "mv")
+    dkey, moved = _move(st, [args.id], args.group, "mv", args.new_group)
     emit(args, {"id": args.id, "group": short_group(dkey), "moved": moved}, f"{args.id} -> {short_group(dkey)}")
 
 
@@ -650,7 +652,7 @@ def cmd_split(args):
         if not cids:
             raise WkError(f"no children of {args.parent} in {short_group(skey)}", code=NOT_FOUND,
                           fix=f"wk ls --group {args.src}")
-    dkey, moved = _move(st, cids, args.dst, "split")
+    dkey, moved = _move(st, cids, args.dst, "split", args.new_group)
     emit(args, {"group": short_group(dkey), "moved": moved}, f"moved {len(moved)} card(s) to {short_group(dkey)}")
 
 
@@ -964,6 +966,7 @@ def build_parser():
     sp.add_argument("--option", action="store_true", help="create it in the pool (state option, not in the queue)")
     sp.add_argument("--register", action="store_true", help="force the register when a kind is both an item and a register")
     sp.add_argument("--blocked-by", nargs="+", help="ids this new item waits for")
+    sp.add_argument("--new-group", action="store_true", help="allow creating a group that forks or resembles an existing one")
 
     sp = add("show", cmd_show, "show a card at a reading tier: -l 0 line, 1 head, 2 full card")
     sp.add_argument("id")
@@ -1050,6 +1053,7 @@ def build_parser():
     sp = add("mv", cmd_mv, "move an item to another group (its id never changes)")
     sp.add_argument("id")
     sp.add_argument("group")
+    sp.add_argument("--new-group", action="store_true", help="allow creating a group that forks or resembles an existing one")
 
     sp = add("split", cmd_split, "move cards from one group to a new one, by parent or by ids")
     sp.add_argument("src")
@@ -1057,6 +1061,7 @@ def build_parser():
     g = sp.add_mutually_exclusive_group(required=True)
     g.add_argument("--parent")
     g.add_argument("--ids", nargs="+")
+    sp.add_argument("--new-group", action="store_true", help="allow creating a group that forks or resembles an existing one")
 
     sp = add("find", cmd_find, "search cards (ids, titles, text); prints L0 lines with file:range")
     sp.add_argument("text")

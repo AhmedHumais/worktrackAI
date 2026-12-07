@@ -89,7 +89,7 @@ wk close mp-7k2qf3 --reason done --proof trailer:main   # commit carrying 'Work:
 | `portfolio` | count active and open items by mode against the explore target |
 | `tree` | an item and its descendants by parent, indented (--depth N, default 6) |
 | `research` | hypotheses with verdict, confidence trend and evidence counts |
-| `import` | import rows of a CSV or Markdown table as items (source keeps re-runs idempotent) |
+| `import` | import rows of a CSV or Markdown table as items (source keeps re-runs idempotent; `--show-map-fields` lists the allowed fields and sections) |
 | `reopen` | reopen a closed item (restores the archived card) or move a shelved item back to option |
 | `link` | link an item to a file span (--ref path[#anchor]) or to another item/group (--related) |
 | `unlink` | remove a ref or related link (needs --why) |

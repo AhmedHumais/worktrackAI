@@ -159,3 +159,41 @@ def test_group_option_places_items(repo, wk, tmp_path):
     assert wk.j("import", path, "--map", "Name=title", "--group", "lab/perf")[0] == 0
     (row,) = _rows().values()
     assert row["group"] == "groups/lab/perf"
+
+
+def test_show_map_fields_lists_per_kind(repo, wk):
+    code, data = wk.j("import", "--show-map-fields")
+    assert code == 0 and "work" in data and "title" in data["work"]["fields"]
+    assert "Summary" in data["work"]["sections"]
+    code, one = wk.j("import", "--show-map-fields", "--kind", "work")
+    assert code == 0 and "work" in one and "register" not in one and len([k for k in one if k != "ok"]) == 1
+    assert wk("import", "--show-map-fields", "--kind", "nope").code != 0
+    r = wk("import", "--show-map-fields")
+    assert r.code == 0 and "fields:" in r.out
+
+
+def test_import_help_epilog_lists_fields(repo, wk):
+    r = wk.run("import", "--help")
+    assert "Allowed --map fields" in r.out and "section:<Name>" in r.out
+
+
+def test_map_names_are_case_insensitive(repo, wk, tmp_path):
+    path = _write(tmp_path, "c.csv", CSV)
+    code, data = wk.j("import", path, "--map", " name = TITLE , score=Value, Note=Section:summary")
+    assert code == 0, data
+    rows = {r["title"]: r for r in _rows().values()}
+    assert rows["First item"]["value"] == "3"
+
+
+def test_unknown_field_error_lists_allowed(repo, wk, tmp_path):
+    path = _write(tmp_path, "c.csv", CSV)
+    r = wk("import", path, "--map", "Name=title,Note=colour")
+    assert r.code != 0
+    assert "Note" in r.err and "colour" in r.err and "allowed fields:" in r.err and "--show-map-fields" in r.err
+
+
+def test_bad_section_error_lists_allowed(repo, wk, tmp_path):
+    path = _write(tmp_path, "c.csv", CSV)
+    r = wk("import", path, "--map", "Name=title,Note=section:Nonsense")
+    assert r.code != 0
+    assert "kind work" in r.err and "sections" in r.err and "Summary" in r.err

@@ -151,6 +151,30 @@ class Store:
                 out.append(str(p.relative_to(self.root))[:-3].replace(os.sep, "/"))
         return out
 
+    def check_new_group(self, key, allow_new=False):
+        """Refuse (REFUSED) creating a group by accident (FORMAT 15.18): `key` does not exist yet and either
+        groups/<key>/ already holds groups (it would fork them: k3.md beside k3/deliver.md) or a sibling of
+        the same name in a near form exists (k-3, K3, k_3). Nesting a new child under an existing flat group
+        (k3/x while k3.md exists) is normal and allowed. Existing groups and allow_new=True never refuse."""
+        if allow_new:
+            return
+        keys = self.group_keys()
+        if key in keys:
+            return
+        kids = sorted(k for k in keys if k.startswith(key + "/"))
+        parent, _, leaf = key.rpartition("/")
+        squash = lambda x: re.sub(r"[-_.]", "", x.lower())
+        near = sorted(k for k in keys if k.rpartition("/")[0] == parent and k != key
+                      and squash(k.rpartition("/")[2]) == squash(leaf))
+        if not (kids or near):
+            return
+        shown = [short_group(k) for k in (kids or near)]
+        more = ", ".join(shown[:4]) + (" ..." if len(shown) > 4 else "")
+        what = "has groups under it" if kids else "is close to an existing group"
+        raise WkError(f"group '{short_group(key)}' does not exist and {what}: {more}", code=REFUSED,
+                      fix=f"did you mean {', '.join(shown[:4])}{' ...' if len(shown) > 4 else ''}? "
+                          f"or: repeat the command with --new-group to create '{short_group(key)}'")
+
     def rel(self, key):
         return f"{key}.md"
 
