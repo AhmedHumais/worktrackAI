@@ -42,10 +42,12 @@ def short_ts(t):
 
 
 def parse_duration(s):
-    m = re.fullmatch(r"(\d+(?:\.\d+)?)\s*([mhd])", s.strip())
+    m = re.fullmatch(r"(\d+(?:\.\d+)?)\s*([smhd])", s.strip())
     if not m:
-        raise WkError(f"bad duration '{s}'", code=USAGE, fix="use a duration like 90m, 2h or 1d")
+        raise WkError(f"bad duration '{s}'", code=USAGE, fix="use a duration like 30s, 90m, 2h or 1d")
     n = float(m.group(1))
+    if m.group(2) == "s":
+        return _dt.timedelta(seconds=n)
     return _dt.timedelta(minutes=n) if m.group(2) == "m" else _dt.timedelta(hours=n) if m.group(2) == "h" \
         else _dt.timedelta(days=n)
 

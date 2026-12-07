@@ -24,7 +24,7 @@ from .util import (CONFLICT, NOT_FOUND, REFUSED, USAGE, WkError, atomic_write, c
 STORE_DIR = ".works"
 IDX_COLS = ["id", "start", "end", "rev", "state", "kind", "rank", "hash", "sechash", "parent", "claim",
             "lease", "resurface", "closed", "updated", "since", "branch", "lane", "worktree", "blocked-by",
-            "waits-on", "active", "reason", "next", "title"]
+            "waits-on", "active", "reason", "prev-worktree", "next", "title"]
 WORKLIST = "WORKLIST.md"
 LEGACY_WORKLIST = "WORKS.md"
 GROUP_RX = re.compile(r"^[a-z0-9][a-z0-9._-]*(/[a-z0-9][a-z0-9._-]*){0,3}$")
@@ -171,7 +171,7 @@ class Store:
                           "branch": f.get("branch", ""), "lane": f.get("lane", ""),
                           "worktree": f.get("worktree", ""), "blocked-by": f.get("blocked-by", ""),
                           "waits-on": f.get("waits-on", ""), "active": f.get("active", ""),
-                          "reason": f.get("reason", ""),
+                          "reason": f.get("reason", ""), "prev-worktree": f.get("prev-worktree", ""),
                           "next": clean(c.sections.get("Resume", "").strip().split("\n")[0])[:160],
                           "title": c.title}
         return rows
@@ -278,15 +278,16 @@ class Store:
             out.append(f"### lane {ln or '-'} ({len(items)}/{self.lane_limit(ln)})")
             for r in items:
                 out.append(f"- {ln or '-'} · {r['id']} · {r['title']} · {r['worktree'] or '-'} @ {r['branch'] or '-'}"
-                           f" · {r['claim'] or 'unclaimed'} · since {r['since'][5:16]} / last {(r['active'] or r['updated'])[5:16]}"
-                           + (f" · LEASE ENDED {r['lease'][5:16]}" if r['lease'] and r['lease'] < iso(_now()) else "")
+                           f" · {r['claim'] or 'unclaimed'} · since {r['since'][5:16]}Z / last {(r['active'] or r['updated'])[5:16]}Z"
+                           + (f" · LEASE ENDED {r['lease'][5:16]}Z" if r['lease'] and r['lease'] < iso(_now()) else "")
                            + f" · next: {r['next'] or '(no Resume)'}")
         out.append("")
         out.append("## QUEUE")
         queue = sorted((r for r in live if r["state"] == "open"), key=rank_key)
         for n, r in enumerate(queue[:qmax], 1):
             out.append(f"{n}. {r['id']} · {r['title']} · {r['kind']}" + (f" · lane {r['lane']}" if r["lane"] else "")
-                       + (f" · blocked-by {r['blocked-by']}" if r["blocked-by"] else ""))
+                       + (f" · blocked-by {r['blocked-by']}" if r["blocked-by"] else "")
+                       + (f" · was in {r['prev-worktree']}" if r.get("prev-worktree") else ""))
         if len(queue) > qmax:
             out.append(f"… {len(queue) - qmax} more: wk ls --state open")
         out.append("")
@@ -300,8 +301,8 @@ class Store:
         integ = sorted((r for r in live if r["state"] in ("review", "pending-merge")), key=rank_key)
         for n, r in enumerate(integ, 1):
             w = r["waits-on"]
-            out.append(f"{n}. {r['branch'] or '-'} · {r['id']} · {r['title']} · ready {'no' if w else 'yes'}"
-                       + (f" · waits-on {w}" if w else ""))
+            out.append(f"{n}. {r['branch'] or '-'} · {r['id']} · {r['title']} · waits-on {w or 'nothing'}"
+                       f" · readiness: wk queue")
         return "\n".join(out).rstrip("\n") + "\n"
 
     def autocommit(self, op, cids):

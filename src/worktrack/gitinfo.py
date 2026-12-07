@@ -95,3 +95,30 @@ def worktrees(cwd):
         elif line == "bare":
             cur["bare"] = True
     return [w for w in res if not w.get("bare")]
+
+
+def is_ancestor(cwd, commit, ref):
+    """True when `commit` is reachable from `ref` (merged into it)."""
+    try:
+        p = subprocess.run(["git", "merge-base", "--is-ancestor", commit, ref], cwd=cwd, capture_output=True)
+    except FileNotFoundError:
+        return False
+    return p.returncode == 0
+
+
+def upstream_status(cwd, branch, base):
+    """Why a branch is not ready to merge: [] when pushed, in sync with its upstream and up to date
+    with `base`; otherwise reasons such as 'not pushed', 'unpushed commits', 'behind main'."""
+    why = []
+    if not ref_exists(cwd, branch):
+        return ["branch missing"]
+    up = _git(cwd, "rev-parse", "--abbrev-ref", f"{branch}@{{upstream}}")
+    if not up:
+        why.append("not pushed")
+    else:
+        ahead = _git(cwd, "rev-list", "--count", f"{up.strip()}..{branch}")
+        if ahead and int(ahead) > 0:
+            why.append("unpushed commits")
+    if ref_exists(cwd, base) and not is_ancestor(cwd, base, branch):
+        why.append(f"behind {base}")
+    return why

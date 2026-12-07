@@ -111,7 +111,13 @@ def orphan_worktrees(st, rows):
     git worktree = one branch = one owner."""
     if not st.code_root:
         return []
-    used = {os.path.realpath(r["worktree"]) for r in rows.values() if r["state"] == "active" and r.get("worktree")}
+    used = set()  # any live card (active, parked, blocked, queued) that names the worktree accounts for it
+    for r in rows.values():
+        if r["state"] not in LIVE_STATES:
+            continue
+        for w in (r.get("worktree"), (r.get("prev-worktree") or "").split(" @ ")[0]):
+            if w and w != "-":
+                used.add(os.path.realpath(w))
     out = []
     for w in gitinfo.worktrees(st.cwd)[1:]:  # the main checkout is exempt; linked worktrees are lanes
         if os.path.realpath(w["path"]) == os.path.realpath(str(st.root)):

@@ -136,6 +136,8 @@ def cmd_new(args):
                             else st.cfg["project"]["default_group"])
     if args.parent:
         st.group_of(args.parent)
+    for b in args.blocked_by or []:
+        st.group_of(b)
     existing = st.all_ids()
     with st.write([key], "new") as tx:
         u, cid = ids.new_ulid_and_id(st.prefix, existing | {c.id for g in tx.groups.values() for c in g.cards},
@@ -143,6 +145,9 @@ def cmd_new(args):
         card = Card(cid, clean(args.title))
         card.fields.update({"state": "open", "kind": kind, "class": args.cls or "",
                             "rank": st.next_rank(tx.groups[key]), "parent": args.parent or ""})
+        if args.blocked_by:
+            card.fields.update({"state": "blocked", "blocked-by": ",".join(args.blocked_by),
+                                "resurface": "after:" + args.blocked_by[0]})
         card.sections["Summary"] = (args.summary or "").strip()
         card.sections["Links"] = "\n".join(f"- {clean(x)}" for x in args.link or [])
         card.when = [[False, clean(w), ""] for w in args.when or []]
@@ -389,7 +394,8 @@ def cmd_park(args):
             fresh = card.sections.get("Resume", "").strip() and (
                 not f.get("since") or (f.get("resumed") or "") >= f.get("since"))
             if not fresh:
-                raise WkError(f"{card.id}: parking needs a Resume written since the claim", code=REFUSED, fix=fix)
+                need = "a Resume written since the claim" if f.get("since") else "a Resume"
+                raise WkError(f"{card.id}: parking needs {need}", code=REFUSED, fix=fix)
         if args.blocked_by:
             for b in args.blocked_by:
                 st.group_of(b)
@@ -439,6 +445,16 @@ def cmd_close(args):
             raise WkError(f"{card.id}: close-when criteria {open_when} have no proof", code=REFUSED,
                           fix=f"wk prove {card.id} {open_when[0]} <{PROOF_TYPES}>")
         f = card.fields
+        override = None
+        if args.reason == "done" and card.state in ("review", "pending-merge"):
+            target = st.cfg["git"].get("integration_target", "main")
+            shas = [p.split(":", 1)[1].split()[0] for p in proofs if p.startswith("commit:")]
+            if not any(gitinfo.is_ancestor(st.cwd, h, target) for h in shas):
+                if not (getattr(args, "unmerged", False) and args.why):
+                    raise WkError(f"{card.id} is in the integration queue and no proof commit is merged into {target}",
+                                  code=REFUSED, fix=f"wk merged {card.id}   (after the merge)   or, deliberately: "
+                                  f"wk close {card.id} --reason done --proof ... --unmerged --why \"<why>\"")
+                override = "unmerged"
         f["state"] = args.reason
         f["closed"] = iso(tx.t)
         if proofs:
@@ -449,8 +465,11 @@ def cmd_close(args):
             f["learned"] = one_line(args.learned, 200)
         for k in ("claim", "since", "lease", "resurface", "active", "reason", "waits-on"):
             f.pop(k, None)
-        return tx.put(card, op="close", log=f"{args.reason}" + (f": {args.why}" if args.why else ""),
-                      event={"why": args.why} if args.why else None)
+        ev = {"why": args.why} if args.why else {}
+        if override:
+            ev["override"] = override
+        return tx.put(card, op="close", log=f"{args.reason}" + (" (UNMERGED override)" if override else "")
+                      + (f": {args.why}" if args.why else ""), event=ev or None)
     c = card_write(st, args.id, "close", fn)
     emit(args, {"id": c.id, "state": c.state, "proof": c.fields.get("proof", ""), "rev": c.rev},
          f"{c.id} closed: {c.state}" + (f" · proof {c.fields['proof']}" if c.fields.get("proof") else ""))
@@ -598,6 +617,24 @@ def cmd_trailers(args):
     emit(args, {"commits": flat}, "\n".join(f"{x['id']}  {x['commit'][:12]}  {x['subject']}" for x in flat) or "(none)")
 
 
+def cmd_merged(args):
+    """Close a queued item as done once its branch (or --commit) is merged into the integration target."""
+    st = Store.discover()
+    c, _, _ = st.load_card(args.id)
+    target = args.target or st.cfg["git"].get("integration_target", "main")
+    ref = args.commit or c.fields.get("branch")
+    sha = gitinfo.resolve_commit(st.cwd, ref) if ref else None
+    if not sha:
+        raise WkError(f"{args.id}: no branch or commit to check", code=REFUSED,
+                      fix=f"wk merged {args.id} --commit <sha of the merged work>")
+    if not gitinfo.is_ancestor(st.cwd, sha, target):
+        raise WkError(f"{args.id}: {ref} ({sha[:12]}) is not merged into {target}", code=REFUSED,
+                      fix=f"merge it first (git merge {ref}), or for a squash merge: wk close {args.id} --reason done --proof trailer:{target}")
+    ns = argparse.Namespace(id=args.id, reason="done", proof=[f"commit:{sha}"], by=None, why=f"merged into {target}",
+                            learned=args.learned, if_rev=None, unmerged=False, json=args.json)
+    return cmd_close(ns)
+
+
 def cmd_alloc(args):
     """Lead: allocate an item to a lane (the lane's agent then claims it)."""
     st = Store.discover()
@@ -618,15 +655,48 @@ def cmd_reassign(args):
     def fn(tx, card):
         f = card.fields
         prev = f.get("claim", "")
+        if f.get("state") == "active":
+            if args.resume:
+                card.sections["Resume"] = args.resume.strip()
+                f["resumed"] = iso(tx.t)
+            elif not (card.sections.get("Resume", "").strip() and (f.get("resumed") or "") >= (f.get("since") or "")):
+                raise WkError(f"{card.id} is active: reassigning it needs a Resume written since the claim",
+                              code=REFUSED, fix=f"wk reassign {card.id} --lane {args.lane} --why \"{args.why}\" "
+                              "--resume \"<where it stands; the next step>\"")
+            if f.get("worktree") or f.get("branch"):
+                f["prev-worktree"] = f"{f.get('worktree') or '-'} @ {f.get('branch') or '-'}"
+            f.pop("worktree", None)
+            f["state"] = "open"
         f["lane"] = clean(args.lane)
         for k in ("claim", "since", "lease", "active"):
             f.pop(k, None)
-        if f.get("state") == "active":
-            f["state"] = "open"
         return tx.put(card, op="reassign", log=f"reassigned to lane {args.lane}" + (f" from {prev}" if prev else "")
                       + f": {args.why}", event={"why": args.why, "displaced": prev})
     c = card_write(st, args.id, "reassign", fn)
     emit(args, {"id": c.id, "lane": c.fields["lane"], "rev": c.rev}, f"{c.id} reassigned to lane {c.fields['lane']}")
+
+
+def cmd_block(args):
+    st = Store.discover()
+    for b in args.by:
+        st.group_of(b)
+
+    def fn(tx, card):
+        f = card.fields
+        if not card.live:
+            raise WkError(f"{card.id} is closed ({card.state})", code=REFUSED, fix=f"wk show {card.id}")
+        if f.get("claim"):
+            raise WkError(f"{card.id} is claimed: park it with a Resume instead", code=REFUSED,
+                          fix=f"wk park {card.id} --blocked-by {' '.join(args.by)} --resume \"<next step>\"")
+        f["state"] = "blocked"
+        f["blocked-by"] = ",".join(args.by)
+        f["resurface"] = "after:" + args.by[0]
+        if args.reason:
+            f["reason"] = one_line(args.reason, 120)
+        return tx.put(card, op="block", log=f"blocked by {', '.join(args.by)}" + (f": {args.reason}" if args.reason else ""))
+    c = card_write(st, args.id, "block", fn)
+    emit(args, {"id": c.id, "state": c.state, "blocked-by": c.fields["blocked-by"], "rev": c.rev},
+         f"{c.id} blocked by {c.fields['blocked-by']}")
 
 
 def cmd_order(args):
@@ -739,11 +809,17 @@ def cmd_queue(args):
     st = Store.discover()
     rows = [r for r in st.all_rows().values() if r["state"] in ("review", "pending-merge")]
     rows.sort(key=rank_key)
-    items = [{"order": n, "branch": r["branch"], "id": r["id"], "title": r["title"], "ready": not r["waits-on"],
-              "waits-on": r["waits-on"]} for n, r in enumerate(rows, 1)]
-    emit(args, {"items": items}, "\n".join(
-        f"{x['order']}. {x['branch'] or '-'} · {x['id']} · {x['title']} · ready {'yes' if x['ready'] else 'no'}"
-        + (f" · waits-on {x['waits-on']}" if x["waits-on"] else "") for x in items) or "(integration queue empty)")
+    base = st.cfg["git"].get("integration_target", "main")
+    items = []
+    for n, r in enumerate(rows, 1):
+        why = ([f"waits on {r['waits-on']}"] if r["waits-on"] else []) + \
+            (gitinfo.upstream_status(st.cwd, r["branch"], base) if r["branch"] else ["no branch"])
+        items.append({"order": n, "branch": r["branch"], "id": r["id"], "title": r["title"], "ready": not why,
+                      "why": why, "waits-on": r["waits-on"]})
+    emit(args, {"items": items, "target": base}, "\n".join(
+        f"{x['order']}. {x['branch'] or '-'} · {x['id']} · {x['title']} · "
+        + ("ready" if x["ready"] else "not ready: " + ", ".join(x["why"])) for x in items)
+        or "(integration queue empty)")
 
 
 # --- parser -------------------------------------------------------------------------------
@@ -772,6 +848,7 @@ def build_parser():
     sp.add_argument("--when", "-w", action="append", help="a close-when criterion (repeatable)")
     sp.add_argument("--link", action="append")
     sp.add_argument("--class", dest="cls")
+    sp.add_argument("--blocked-by", nargs="+", help="ids this new item waits for")
 
     sp = add("show", cmd_show, "show a card at a reading tier: -l 0 line, 1 head, 2 full card")
     sp.add_argument("id")
@@ -820,7 +897,14 @@ def build_parser():
     sp.add_argument("--by")
     sp.add_argument("--why")
     sp.add_argument("--learned")
+    sp.add_argument("--unmerged", action="store_true", help="close a queued item whose branch is not merged (needs --why)")
     sp.add_argument("--if-rev", type=int)
+
+    sp = add("merged", cmd_merged, "close a queued item as done once its branch is merged into the integration target")
+    sp.add_argument("id")
+    sp.add_argument("--commit", help="the merged commit (default: the item's branch tip)")
+    sp.add_argument("--target", help="default: [git] integration_target, else main")
+    sp.add_argument("--learned")
 
     sp = add("prove", cmd_prove, "mark close-when criterion N as proven")
     sp.add_argument("id")
@@ -871,6 +955,13 @@ def build_parser():
     sp.add_argument("id")
     sp.add_argument("--lane", required=True)
     sp.add_argument("--why", required=True)
+
+    sp.add_argument("--resume", help="required for an active item unless its Resume is fresh")
+
+    sp = add("block", cmd_block, "mark an unclaimed item blocked by other items (no Resume needed)")
+    sp.add_argument("id")
+    sp.add_argument("--by", nargs="+", required=True)
+    sp.add_argument("--reason")
 
     sp = add("order", cmd_order, "move an item in the queue (journalled)")
     sp.add_argument("id")

@@ -23,7 +23,7 @@ LAYOUT = [
     ["state", "kind", "class", "rank", "rev", "hash"],
     ["parent", "blocked-by"],
     ["lane", "claim", "since", "active", "lease"],
-    ["worktree", "branch"],
+    ["worktree", "branch", "prev-worktree"],
     ["resurface", "reason", "waits-on"],
     ["closed", "by", "proof"],
     ["learned"],
