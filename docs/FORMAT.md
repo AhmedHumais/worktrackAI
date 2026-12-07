@@ -518,7 +518,9 @@ replaces the earlier one) and shrinks the card in its group file to:
 - sections: `Caveats` and `Abstract` when non-empty, nothing else.
 
 The close event carries `"reset": true` with the shrunk sections and `"archive": {"title", "fields",
-"sections", "when"}`, the full pre-shrink snapshot, so a journal replay rebuilds both files.
+"sections", "criteria"}`, the full pre-shrink snapshot (`criteria` = the Close when list; the archived
+card's `was` field holds the pre-close state), so a journal replay rebuilds both files. Archive files
+keep the group key (`archive/2026/groups/core/cli.md`) and list cards sorted by id.
 Archive files are written under the group's lock. `wk show <id>` shows the shrunk card; `wk show
 <id> --full` shows the archived one. `wk reopen <id> --why T` restores the archived snapshot (event
 `reset: true`, op `reopen`), sets state `open` (or `option` when the pre-close state was `option` or
@@ -581,3 +583,69 @@ review status record it there and in the log line. `wk changes` reads it.
 Claims (and every command that moves an item into `active` or changes its `lane` while active)
 take the store-wide lock `lanes.lock` before the group lock and recount the lane's WIP from fresh
 rows while holding it, so two claims on different groups cannot both take the last slot.
+
+### 15.13 Evidence registry (records of measurements and evidence)
+
+A **record** logs one measurement or piece of evidence once, with what is needed to understand or
+reproduce it, linked to any number of targets.
+
+- Files: `evidence/<area>/<YYYY-MM>.md` (month of creation; area from `--area`, default `general`),
+  group key `evidence/<area>/<YYYY-MM>`, same card format, sentinel and `.idx` as group files, scanned
+  by `group_keys()` with `groups/` and `registers/`.
+- Id: `ev-` + the usual ULID tail (the store prefix is not used).
+- `state: record`, `kind: evidence`. A record is never live and never closed: it is not in
+  WORKLIST.md, `wk now`, the queue, the pool or WIP, and `claim`, `park`, `close`, `commit`, `order`
+  refuse it (exit 5).
+- APPEND-ONLY: after creation no structured key changes, except that `wk note` may append to the free
+  sections. A correction is a new record with `supersedes: ev-…`; the old one is listed as
+  superseded by the reverse lookup (never edited).
+
+Keys (layout lines after `verdict ...`):
+
+| Key | Meaning |
+|---|---|
+| `etype` | `measurement`, `test-run`, `benchmark`, `observation`, `log`, `review` |
+| `targets` | comma-separated item ids, `group:<group key short form>` and/or `project` |
+| `series`, `baseline`, `supersedes` | series name; `ev-` id of the baseline record; `ev-` id corrected |
+| `metrics` | `key=value[unit]` pairs joined by one space, e.g. `p50=53us p99=0.61ms loss=0/4492` |
+| `criterion` | free text, e.g. `p99 < 1ms` |
+| `verdict` | on records: `pass`, `fail` or `info` |
+| `conditions` | `key=value` pairs joined by `; ` (values never contain `;`), auto-captured first, then the user's |
+| `method` | the exact command (one line) |
+| `script` | `<path>@sha256:<16 hex>` of the script run, when given |
+| `artifact` | `<path or URL> sha256:<16 hex> size:<bytes>` entries joined by `; ` (a URL has no hash) |
+
+Title = the `what` (quantity or claim). Sections: `Result` (human-readable values), `Caveats`,
+`Notes` (appended by `wk note`).
+
+Auto-captured conditions (by `wk measure`): `commit` (code HEAD sha, 12 hex), `dirty` (`yes|no`),
+`branch`, `host`, `os` (system + release), `python`, `wk` (version), `date` (UTC), `by`
+(agent@writer); a missing one (no git) is left out, never guessed.
+
+Commands:
+
+- `wk measure "<what>" --targets T [T...] [--type measurement] [--area A] [--metric k=v]...
+  [--cond k=v]... [--cmd "<command>"] [--script <path>] [--artifact <path|url>]... [--criterion T]
+  [--verdict pass|fail|info] [--result T] [--caveat T] [--series S] [--baseline ev-…]
+  [--supersedes ev-…]` creates a record (op `measure`). Each target must exist (`project` and
+  `group:<g>` are always valid when the group exists). `--metric` keys are `[a-z0-9_.-]+`.
+- `wk evidence ls [--target X] [--series S] [--since D] [--project]`: L0 lines
+  `<id> · <what> · <etype> · <verdict or -> · <metrics>` newest first.
+- `wk evidence show ev-…`: the record (alias of `wk show`).
+- `wk evidence compare ev-a ev-b`: per metric `key: a -> b (delta, %)` (numbers with the same unit;
+  otherwise `not comparable`), then every condition that differs `key: a | b`, then a line
+  `comparable: yes|no` (no when any condition other than `date`, `by`, `commit`, `dirty` differs, or
+  units differ).
+- `wk evidence <hyp> --for|--against <id>` (15.4) also accepts an `ev-` record as the evidence.
+- `wk show <item>` and `wk show group:<g>` end with the records that target them, as L0 lines
+  (at most 10, then `… N more: wk evidence ls --target X`).
+- Proofs: `--proof evidence:<ev-id>` is stored as `evidence:<ev-id>`; it counts as verified only
+  when the record exists and its verdict is `pass`, otherwise the close/prove is refused (exit 5)
+  unless given as `unverified:`. `bench:<id>` resolves the same way when `<id>` is an `ev-` id
+  (stays recorded-only otherwise, as in format 1).
+- `wk check` problems: `evidence-no-conditions`, `evidence-no-method` (no `method` and no `script`),
+  `evidence-artifact-missing` (a local path that does not exist), `evidence-artifact-changed`
+  (sha256 differs), `evidence-script-changed`.
+- `wk import ... --kind evidence` maps table rows to records (`what`, `etype`, `targets`, `metrics`,
+  `conditions`, `method`, `verdict`, `result`, `series`, `date`); auto-capture is off for imports
+  (conditions come from the table only), `source:` keeps it idempotent.

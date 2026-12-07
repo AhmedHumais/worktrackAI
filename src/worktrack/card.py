@@ -26,6 +26,12 @@ LAYOUT = [
     ["worktree", "branch", "prev-worktree"],
     ["resurface", "reason", "waits-on", "parked"],
     ["verdict", "confidence", "evidence", "review-due"],
+    ["etype", "targets", "series", "baseline", "supersedes"],
+    ["metrics"],
+    ["criterion"],
+    ["conditions"],
+    ["method", "script"],
+    ["artifact"],
     ["value", "odds", "cost", "info"],
     ["closed", "by", "proof", "proof-checked", "archived"],
     ["learned"],
@@ -37,6 +43,7 @@ KNOWN = [k for line in LAYOUT for k in line]
 POOL_STATES = ["option", "shelved"]
 LIVE_STATES = ["open", "active", "review", "pending-merge", "parked", "blocked", "regressed"] + POOL_STATES
 CLOSED_STATES = ["done", "dropped", "superseded", "duplicate"]
+RECORD_STATE = "record"  # evidence records (FORMAT 15.13): append-only, never live, never closed
 SEP = " · "
 HEAD_RX = re.compile(r"^## (\S+) · (.*)$")
 WHEN_RX = re.compile(r"^- \[( |x)\] (.*?)(?: \(proof: (.+)\))?$")
@@ -79,7 +86,7 @@ class Card:
 
     @property
     def live(self):
-        return self.state not in CLOSED_STATES
+        return self.state not in CLOSED_STATES and self.state != RECORD_STATE
 
     def struct_hash(self):
         f = {k: v for k, v in self.fields.items() if k != "hash"}
