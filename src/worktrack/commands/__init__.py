@@ -4,7 +4,8 @@
 cli.py keeps the phase-1 commands; new commands live here so parallel work touches disjoint files."""
 import importlib
 
-NAMES = ["pool", "research", "scoring", "portfolio", "views", "importer", "archive", "links", "registry", "context", "mcp"]
+NAMES = ["pool", "research", "scoring", "portfolio", "views", "importer", "archive", "links", "registry", "context",
+         "mcp", "hooks"]
 
 
 def modules():

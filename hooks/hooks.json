@@ -1,0 +1,13 @@
+{
+  "hooks": {
+    "SessionStart": [
+      {"hooks": [{"type": "command", "command": "\"${CLAUDE_PLUGIN_ROOT}/bin/wk-run\" hooks run session-start"}]}
+    ],
+    "PostToolUse": [
+      {"matcher": "Read|Edit|Write", "hooks": [{"type": "command", "command": "\"${CLAUDE_PLUGIN_ROOT}/bin/wk-run\" hooks run post-tool"}]}
+    ],
+    "Stop": [
+      {"hooks": [{"type": "command", "command": "\"${CLAUDE_PLUGIN_ROOT}/bin/wk-run\" hooks run stop"}]}
+    ]
+  }
+}

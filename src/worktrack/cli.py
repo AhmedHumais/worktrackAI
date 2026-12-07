@@ -17,7 +17,7 @@ from .util import (CONFLICT, INTERNAL, NOT_FOUND, OK, PROBLEMS, REFUSED, USAGE, 
 from .cmdutil import (PROOF_TYPES, TRIGGER_HELP, card_write, check_rev, emit, me, parse_proof, parse_trigger,
                       refuse_record, trigger_due)
 from . import commands
-from .commands import registry
+from .commands import hooks, registry
 from .commands.archive import close_put
 
 
@@ -26,10 +26,19 @@ def cmd_init(args):
     cwd = os.getcwd()
     base = gitinfo.toplevel(cwd) or cwd
     prefix = args.prefix or (re.sub(r"[^a-z]", "", os.path.basename(base).lower())[:2] or "wk")
-    st = Store.init(cwd, prefix, args.name or os.path.basename(base), "embedded" if args.embedded else "own",
-                    args.profile)
-    emit(args, {"root": str(st.root), "prefix": prefix, "profile": args.profile},
-         f"initialised {st.root} (prefix {prefix}, mode {'embedded' if args.embedded else 'own'})")
+    try:
+        st = Store.init(cwd, prefix, args.name or os.path.basename(base), "embedded" if args.embedded else "own",
+                        args.profile)
+    except WkError as e:
+        if not (args.agent_files and e.code == REFUSED):
+            raise
+        files = hooks.write_agent_files(base)  # the store exists: only (re)write the agent files
+        emit(args, {"agent_files": files}, f"store exists; agent files: {', '.join(files) or 'unchanged'}")
+        return
+    files = hooks.write_agent_files(base) if args.agent_files else []
+    emit(args, {"root": str(st.root), "prefix": prefix, "profile": args.profile, "agent_files": files},
+         f"initialised {st.root} (prefix {prefix}, mode {'embedded' if args.embedded else 'own'})"
+         + (f"; wrote {', '.join(files) or 'agent files (unchanged)'}" if args.agent_files else ""))
 
 
 def cmd_new(args):
@@ -581,6 +590,9 @@ def cmd_find(args):
 def cmd_check(args):
     st = Store.discover()
     problems = checks.check(st, now(), args.hours)
+    if args.mine:
+        mine = {i for i, r in st.all_rows().items() if r["claim"] == me(st)}
+        problems = [p for p in problems if p.get("id") in mine]
     emit(args, {"problems": problems},
          "\n".join(f"{p['code']}: {p['msg']}\n  fix: {p['fix']}" for p in problems) or "check: ok")
     if args.json:
@@ -834,6 +846,8 @@ def build_parser():
     sp.add_argument("--embedded", action="store_true", help="track the store in the code repository")
     sp.add_argument("--profile", choices=["software", "research", "both"], default="both",
                     help="which item kinds to enable (default both)")
+    sp.add_argument("--agent-files", action="store_true",
+                    help="also write the wk block into AGENTS.md (and @AGENTS.md into a missing CLAUDE.md)")
 
     sp = add("new", cmd_new, "create an item")
     sp.add_argument("title")
@@ -940,6 +954,7 @@ def build_parser():
 
     sp = add("check", cmd_check, "lint: budgets, hand edits, stale work (exit 6 on problems)")
     sp.add_argument("--hours", type=float, help="stale claim threshold (default from config)")
+    sp.add_argument("--mine", action="store_true", help="only problems of items I have claimed")
 
     sp = add("fsck", cmd_fsck, "verify the store; --repair finishes interrupted writes and rebuilds from the journal")
     sp.add_argument("--repair", action="store_true")
