@@ -106,17 +106,63 @@ def is_ancestor(cwd, commit, ref):
     return p.returncode == 0
 
 
+def remote_of(cwd, remote=None):
+    """The remote to compare with: the configured one if it exists, else origin (None when there is none)."""
+    out = _git(cwd, "remote")
+    names = out.split() if out else []
+    if remote and remote in names:
+        return remote
+    return "origin" if "origin" in names else (names[0] if len(names) == 1 else None)
+
+
+def integration_refs(cwd, target, remote=None, timeout=15):
+    """(refs, warning): the refs a branch must be reachable from to count as merged into `target`.
+    The remote's `<remote>/<target>` after a bounded fetch; when the fetch fails (offline) the local
+    target and the last known remote ref, with a warning. No remote: the local target."""
+    rem = remote_of(cwd, remote)
+    if not rem:
+        return [target], None
+    remote_ref = f"{rem}/{target}"
+    err = ""
+    try:
+        p = subprocess.run(["git", "fetch", "-q", rem, target], cwd=cwd, capture_output=True, text=True, timeout=timeout)
+        if p.returncode == 0:
+            return ([remote_ref] if ref_exists(cwd, remote_ref) else [target]), None
+        err = (p.stderr or p.stdout).strip().splitlines()[-1:] or ["fetch failed"]
+        err = err[0]
+    except subprocess.TimeoutExpired:
+        err = f"timed out after {timeout} s"
+    except OSError as e:
+        err = str(e)
+    refs = [target] + ([remote_ref] if ref_exists(cwd, remote_ref) else [])
+    return refs, f"could not fetch {rem} ({err[:120]}); compared with {' and '.join(refs)}, which may be stale"
+
+
+def merged_into(cwd, commit, refs):
+    return any(is_ancestor(cwd, commit, r) for r in refs)
+
+
 def upstream_status(cwd, branch, base):
-    """Why a branch is not ready to merge: [] when pushed, in sync with its upstream and up to date
-    with `base`; otherwise reasons such as 'not pushed', 'unpushed commits', 'behind main'."""
+    """Why a branch is not ready to merge: [] when pushed, in sync with its remote branch and up to date
+    with `base`; otherwise reasons such as 'not pushed', 'unpushed commits', 'behind main'.
+    The branch is compared with <remote>/<branch>; an upstream that is a different branch (a worktree
+    branch cut from origin/main) is ignored."""
     why = []
     if not ref_exists(cwd, branch):
         return ["branch missing"]
-    up = _git(cwd, "rev-parse", "--abbrev-ref", f"{branch}@{{upstream}}")
+    up = (_git(cwd, "rev-parse", "--abbrev-ref", f"{branch}@{{upstream}}") or "").strip()
+    rem = up.split("/", 1)[0] if up and "/" in up else remote_of(cwd)
+    cmp_ref = f"{rem}/{branch}" if rem else None
+    if up and up == cmp_ref:
+        pass
+    elif cmp_ref and ref_exists(cwd, f"refs/remotes/{cmp_ref}"):
+        up = cmp_ref
+    else:
+        up = ""
     if not up:
         why.append("not pushed")
     else:
-        ahead = _git(cwd, "rev-list", "--count", f"{up.strip()}..{branch}")
+        ahead = _git(cwd, "rev-list", "--count", f"{up}..{branch}")
         if ahead and int(ahead) > 0:
             why.append("unpushed commits")
     if ref_exists(cwd, base) and not is_ancestor(cwd, base, branch):

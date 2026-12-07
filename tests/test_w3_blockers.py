@@ -22,7 +22,8 @@ def test_resurface_only_when_all_closed(wk):
     assert "(1 live)" in [x for x in wk("ls").out.splitlines() if w in x][0]
     assert w not in wk("now").out.split("## Due")[-1] if "## Due" in wk("now").out else True
     assert wk("close", c, "--reason", "dropped", "--why", "test").code == 0
-    assert "(0 live)" in [x for x in wk("ls").out.splitlines() if w in x][0]
+    line = [x for x in wk("ls").out.splitlines() if w in x][0]
+    assert "[blocked]" not in line and "(0 live)" not in line  # 0.4.1: the last close unblocks it
 
 
 def test_trigger_due_unit():

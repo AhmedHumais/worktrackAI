@@ -7,7 +7,7 @@ import re
 
 from . import gitinfo
 from .card import CLOSED_STATES, LIVE_STATES, RECORD_STATE, SEP, Card, clean
-from .store import Store, blockers_of, short_group
+from .store import Store, blockers_of, live_blockers, short_group
 from .util import (CONFLICT, NOT_FOUND, REFUSED, USAGE, WkError, iso, now, one_line, parse_ts, tokens)
 
 PROOF_TYPES = "commit:<sha> | trailer:<ref> | test:<result-file> | bench:<id> | evidence:<ev-id> | unverified:<text>"
@@ -24,6 +24,32 @@ def card_write(st, cid, op, fn):
                 continue
             return fn(tx, tx.card(cid))
     raise WkError(f"{cid} keeps moving between groups", code=CONFLICT, fix=f"wk show {cid}; then retry")
+
+
+def stuck_blocked(rows):
+    """Items [blocked] on blockers that are all closed (every blocker exists and is closed)."""
+    return sorted((r for r in rows.values() if r["state"] == "blocked" and blockers_of(r)
+                   and str(r.get("resurface") or "after:").startswith("after:") and not live_blockers(rows, r)),
+                  key=lambda r: r["id"])
+
+
+def unblock_ready(st, rows=None):
+    """Resurface to open every [blocked] item whose blockers are all closed (keeps lane, rank, Resume).
+    Journalled as 'unblock'. Returns the ids. Called after a close, by `wk now` and by `wk fsck --repair`
+    (stores written by versions before 0.4.1 have items stuck at '(0 live)')."""
+    done = []
+    for r in stuck_blocked(rows if rows is not None else st.all_rows()):
+        def fn(tx, card, cid=r["id"]):
+            f = card.fields
+            if card.state != "blocked":
+                return None
+            for k in ("resurface", "reason", "waits-on"):
+                f.pop(k, None)
+            f["state"] = "open"
+            return tx.put(card, op="unblock", log="unblocked: " + ", ".join(blockers_of(f)) + " closed")
+        if card_write(st, r["id"], "unblock", fn):
+            done.append(r["id"])
+    return done
 
 
 def refuse_record(card, what):

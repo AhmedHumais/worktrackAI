@@ -379,7 +379,10 @@ refusal carries a `fix` that is the exact command to run next.
 
 ## Integration, blocking and reassignment rules (added after the first trial)
 
-- **config:** `[git] integration_target = "main"` is the branch that queued items merge into.
+- **config:** `[git] integration_target = "main"` is the branch that queued items merge into. Since 0.4.1 the check
+  compares with `<remote>/<target>` after a bounded `git fetch` (optional `[git] remote` (default `origin`) and
+  `fetch_timeout` seconds (default 15)); offline it falls back to the local branch and the last known remote ref
+  with one warning. A repository without a remote uses the local branch.
 - **`wk close <id> --reason done`** on an item in the integration queue (`review` / `pending-merge`) is refused (exit 5) unless a `commit:` proof is an ancestor of the integration target. The only other way is a deliberate `--unmerged --why "<why>"`, which is journalled as `"override": "unmerged"` on the close event.
 - **`wk merged <id> [--commit <sha>] [--target <branch>]`** checks that the item's branch tip (or `--commit`) is merged into the target. If it is, it closes the item as done with proof `commit:<sha>`.
 - **`wk queue`** computes readiness live. An item is ready when it waits on nothing, its branch has an upstream, it has no unpushed commits, and the target is an ancestor of it (it is up to date). Otherwise `why` lists the reasons: `waits on <x>`, `not pushed`, `unpushed commits`, `behind <target>`, `branch missing`. WORKLIST.md shows only `waits-on <x|nothing>`, because readiness changes with git state.
@@ -740,7 +743,8 @@ unbound_kinds = ["idea", "hypothesis", "experiment", "question"]   # these kinds
 - The Stop hook runs `wk check` without the git proof check and ignores info-level problems.
 - The proof check caches `git patch-id` results per code repository in `<git common dir>/worktrack-patch-ids.json`
   (keyed by the integration target's head; later runs scan only the commits added since). It is local, never in the store.
-- `WK_TIMING=1`: every call prints `wk timing: <total>; git ..; fsync ..; lock ..` on stderr (diagnostics only).
+- `WK_TIMING=1`: every call prints `wk timing: <total>; git ..; fsync ..; lock ..` on stderr (diagnostics only),
+  and, since 0.4.1, `wk timing git calls: <argv[0..2]> <ms> ms; ...` (slowest first).
 
 ### 15.17 Remote artifacts, metric keys, external refs
 
@@ -790,10 +794,18 @@ group (`k3/x` while `k3.md` exists) is normal and allowed; existing groups are n
 - **Autopush.** Optional `[git] autopush = false` (default false; a store without the key behaves as
   before). When true and an autocommit made a commit, the store branch is pushed to its upstream (or
   `origin <branch>` when no upstream is set). The push has a 20 s timeout and up to 3 tries with a small
-  backoff; it never blocks or fails the write: on failure one warning line goes to stderr with the fix
-  (`git -C <store> push`). A store without any remote skips the push silently. With autopush off no extra
-  git call is made. `wk check` reports `unpushed` when autopush is on and the store branch is ahead of its
-  upstream (`git rev-list --count @{u}..HEAD`, local only; no network; skipped without an upstream).
+  backoff. Since 0.4.1 the push is ASYNC: the write only marks a push as wanted and starts a detached
+  worker (`wk _autopush <store>`); one worker runs per store (flock in the system temp dir), and writes
+  that land during a push cause one more push (coalesced). The write path makes no push call and
+  never waits. A failure is recorded (temp dir) and shown by `wk check` as `unpushed` with the last
+  error. A store without any remote skips the push silently. With autopush off no extra process starts.
+  `wk check` reports `unpushed` when the store branch is ahead of `origin/<branch>` (or its upstream),
+  or was never pushed, or the last background push failed (local refs only; no network).
+- **Readiness (0.4.1).** `wk queue` compares a branch with `<remote>/<branch>`; an upstream that is another
+  branch (a worktree branch cut from `origin/main`) is ignored. "not pushed" only when that ref is missing.
+- **Auto-unblock (0.4.1).** The write that closes the last blocker of a `[blocked]` item (and `wk now`,
+  `wk fsck --repair` for stores written earlier) sets it to `open`, keeping lane, rank and Resume, journalled
+  as op `unblock`. `wk fsck` reports `blockers-closed` for an item stuck that way.
 - **Several blockers.** `blocked-by: a,b,c` is shown in `wk ls` and in WORKLIST (QUEUE, BLOCKED / PARKED)
   as `blocked-by a,b,c (2 live)` (the count of blockers not yet closed). A stored `resurface: after:<first>`
   stays for compatibility, but an `after:` trigger of an item with `blocked-by` is due only when every

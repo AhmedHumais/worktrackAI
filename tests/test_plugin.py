@@ -13,7 +13,7 @@ J = lambda p: json.loads((ROOT / p).read_text())
 
 def test_manifests():
     pl, mk = J(".claude-plugin/plugin.json"), J(".claude-plugin/marketplace.json")
-    assert re.fullmatch(r"[a-z0-9-]+", pl["name"]) and pl["version"] == "0.4.0"
+    assert re.fullmatch(r"[a-z0-9-]+", pl["name"]) and pl["version"] == "0.4.1"
     assert isinstance(pl["author"], dict) and pl["author"]["name"] and pl["description"] and pl["repository"]
     assert mk["owner"]["name"] and mk["name"]
     assert [p["name"] for p in mk["plugins"]] == [pl["name"]] and mk["plugins"][0]["source"] == "./"

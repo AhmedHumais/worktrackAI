@@ -455,35 +455,10 @@ class Store:
                             "the next write commits it\n")
         return False
 
-    def autopush(self, timeout=20, tries=3):
-        """`[git] autopush = true`: push the store branch after an autocommit. Never blocks or fails a write:
-        a failure is one warning line. A store without a remote is skipped silently."""
-        root = str(self.root)
-
-        def git(*a, t=timeout):
-            return subprocess.run(["git", *a], cwd=root, capture_output=True, text=True, timeout=t)
-        try:
-            if not git("remote", "-v", t=10).stdout.strip():
-                return False
-            br = git("rev-parse", "--abbrev-ref", "HEAD", t=10).stdout.strip()
-            if not br or br == "HEAD":
-                return False
-            cmd = ["push", "-q"] if git("rev-parse", "--abbrev-ref", "@{u}", t=10).returncode == 0 \
-                else ["push", "-q", "origin", br]
-            err = ""
-            for attempt in range(tries):
-                try:
-                    p = git(*cmd)
-                    if p.returncode == 0:
-                        return True
-                    err = (p.stderr or p.stdout).strip()
-                except subprocess.TimeoutExpired:
-                    err = f"timed out after {timeout} s"
-                time.sleep(0.5 * (attempt + 1))
-        except (OSError, subprocess.SubprocessError) as e:
-            err = str(e)
-        os.sys.stderr.write(f"warning: store autopush failed ({err[:160]}); run: git -C {root} push\n")
-        return False
+    def autopush(self):
+        """`[git] autopush = true`: ask for a background push (never blocks or fails a write)."""
+        from . import autopush
+        autopush.request(self.root)
 
     def next_rank(self, g=None):
         """Ranks are global fractional keys (one queue across groups); a new item goes to the end."""

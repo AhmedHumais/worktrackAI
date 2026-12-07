@@ -62,18 +62,34 @@ def stale(st, rows, t, hours=None):
 
 
 def unpushed(st):
-    """autopush on and the store branch is ahead of its upstream (local only: no network)."""
+    """autopush on and the store branch is ahead of its remote branch (local only: no network), or the
+    last background push failed."""
     if not st.cfg["git"].get("autopush"):
         return []
+
+    def git(*a):
+        return subprocess.run(["git", *a], cwd=str(st.root), capture_output=True, text=True, timeout=10)
     try:
-        p = subprocess.run(["git", "rev-list", "--count", "@{u}..HEAD"], cwd=str(st.root), capture_output=True,
-                           text=True, timeout=10)
-        n = int(p.stdout.strip()) if p.returncode == 0 else 0
+        if not git("remote").stdout.strip():
+            return []
+        br = git("rev-parse", "--abbrev-ref", "HEAD").stdout.strip()
+        n = 0
+        for ref in (f"origin/{br}", "@{u}"):
+            p = git("rev-list", "--count", f"{ref}..HEAD")
+            if p.returncode == 0:
+                n = int(p.stdout.strip())
+                break
+        else:  # never pushed
+            p = git("rev-list", "--count", "HEAD")
+            n = int(p.stdout.strip()) if p.returncode == 0 else 0
     except (OSError, ValueError, subprocess.SubprocessError):
         return []
-    if n <= 0:
+    from . import autopush
+    why = autopush.failure(st.root)
+    if n <= 0 and not why:
         return []
-    return [_p("unpushed", None, f"{n} store commit(s) not pushed (autopush is on)", f"git -C {st.root} push")]
+    return [_p("unpushed", None, f"{n} store commit(s) not pushed (autopush is on)" + (f"; last push: {why[:120]}" if why else ""),
+               f"git -C {st.root} push")]
 
 
 def check(st, t, hours=None, cheap=False):
@@ -343,6 +359,10 @@ def fsck(st, repair=False):
     for cid, (gk, card, _) in rp.items():
         if cid not in seen:
             problems.append(_p("card-missing", cid, f"{cid} is in the journal but in no group file", "wk fsck --repair", gk))
+    from .cmdutil import stuck_blocked, unblock_ready
+    for r in stuck_blocked(st.all_rows()):
+        problems.append(_p("blockers-closed", r["id"], f"{r['id']} is [blocked] but every blocker is closed",
+                           "wk fsck --repair   (or wk now)", r.get("group")))
     arch = replay_archive(st)
     problems += _archive_problems(st, arch)
     if (st.root / LEGACY_WORKLIST).exists():
@@ -356,6 +376,7 @@ def fsck(st, repair=False):
         problems.append(_p("index-stale", None, "INDEX.md does not match the group files", "wk fsck --repair"))
     if repair:
         repaired += _repair(st, sorted(set(keys) | rp_keys), rp, arch)
+        repaired += [f"unblocked {c} (every blocker is closed)" for c in unblock_ready(st)]
         if index_stale:
             st.regen_works()
             repaired.append("rewrote INDEX.md")

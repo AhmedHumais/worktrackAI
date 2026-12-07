@@ -140,7 +140,7 @@ Store discovery: `$WK_STORE`, else the nearest `.works/` at or above the working
 checkout's `.works/` when you run inside a linked git worktree, so every agent worktree shares one store. The
 session-start hook injects `wk context` of the item claimed in the session's worktree (else the item claimed by
 `WK_AGENT`, else the entry index); links in hook, MCP and `wk context` output resolve from the caller's directory.
-A slow command? `WK_TIMING=1 wk <command>` prints one stderr line: total time, lock waits, git calls and fsyncs.
+A slow command? `WK_TIMING=1 wk <command>` prints one stderr line (total time, lock waits, git calls and fsyncs) and the slowest git calls with their milliseconds.
 
 **Codex, Gemini CLI, Cursor** (no hooks; MCP server plus the AGENTS.md block above):
 
@@ -182,7 +182,7 @@ Paste this into your project's `AGENTS.md` (or `CLAUDE.md`):
 
 ## Projects that may not commit, or need one tracker file
 
-- Backup of the store: `[git] autopush = true` in `config.toml` pushes the store branch after each autocommit (short timeout, never blocks a write; `wk check` reports `unpushed`).
+- Backup of the store: `[git] autopush = true` in `config.toml` pushes the store branch after each autocommit, in a detached background process that coalesces bursts (a write never waits for it; `wk check` reports `unpushed` when it fails).
 
 - No commits in the code repository: `wk init --store ~/stores/proj` creates the store outside it, with
   autocommit off (add `--git` and the store directory becomes its own small repository). Nothing is written

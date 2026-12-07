@@ -16,7 +16,7 @@ from .store import WORKLIST, Store, fmt_rank, rank_key, row_l0, short_group
 from .util import (CONFLICT, INTERNAL, NOT_FOUND, OK, PROBLEMS, REFUSED, USAGE, WkError, iso, now, one_line,
                    parse_duration, parse_ts, tokens)
 
-from .cmdutil import (PROOF_TYPES, TRIGGER_HELP, card_write, check_rev, emit, me, parse_proof, parse_trigger,
+from .cmdutil import (PROOF_TYPES, unblock_ready, TRIGGER_HELP, card_write, check_rev, emit, me, parse_proof, parse_trigger,
                       refuse_record, trigger_due)
 from . import commands
 from .commands import hooks, registry
@@ -208,6 +208,10 @@ def cmd_ls(args):
 
 def cmd_now(args):
     st = Store.discover()
+    try:  # items stuck [blocked] by an older version resurface here
+        unblock_ready(st)
+    except (WkError, OSError):
+        pass
     t = now()
     rows = st.all_rows()
     live = {k: r for k, r in rows.items() if r["state"] in LIVE_STATES and r["state"] not in POOL_STATES}
@@ -502,6 +506,16 @@ def cmd_park(args):
          f"{c.id} {c.state} until {c.fields['resurface']}")
 
 
+def _integration_refs(st, target):
+    """Refs that count as `target`: origin/<target> after a bounded fetch (the local branch of a long-lived
+    checkout is stale); offline: the local branch too, with one warning."""
+    g = st.cfg["git"]
+    refs, warn = gitinfo.integration_refs(st.cwd, target, g.get("remote"), int(g.get("fetch_timeout", 15)))
+    if warn:
+        sys.stderr.write(f"warning: {warn}\n")
+    return refs
+
+
 def cmd_close(args):
     st = Store.discover()
     st.group_of(args.id)  # an unknown id is "not found" before any other check
@@ -534,7 +548,8 @@ def cmd_close(args):
         if args.reason == "done" and card.state in ("review", "pending-merge"):
             target = st.cfg["git"].get("integration_target", "main")
             shas = [p.split(":", 1)[1].split()[0] for p in proofs if p.startswith("commit:")]
-            if not any(gitinfo.is_ancestor(st.cwd, h, target) for h in shas):
+            refs = (getattr(args, 'refs', None) or _integration_refs(st, target)) if shas else [target]
+            if not any(gitinfo.merged_into(st.cwd, h, refs) for h in shas):
                 if not (getattr(args, "unmerged", False) and args.why):
                     raise WkError(f"{card.id} is in the integration queue and no proof commit is merged into {target}",
                                   code=REFUSED, fix=f"wk merged {card.id}   (after the merge)   or, deliberately: "
@@ -557,8 +572,13 @@ def cmd_close(args):
         return close_put(tx, card, was, log=f"{args.reason}" + (" (UNMERGED override)" if override else "")
                          + (f": {args.why}" if args.why else ""), event=ev or None)
     c = card_write(st, args.id, "close", fn)
-    emit(args, {"id": c.id, "state": c.state, "proof": c.fields.get("proof", ""), "rev": c.rev},
-         f"{c.id} closed: {c.state}" + (f" · proof {c.fields['proof']}" if c.fields.get("proof") else ""))
+    try:
+        unblocked = unblock_ready(st)
+    except WkError:  # the close is done; `wk now` or `wk fsck --repair` will resurface them
+        unblocked = []
+    emit(args, {"id": c.id, "state": c.state, "proof": c.fields.get("proof", ""), "rev": c.rev, "unblocked": unblocked},
+         f"{c.id} closed: {c.state}" + (f" · proof {c.fields['proof']}" if c.fields.get("proof") else "")
+         + (f"\nunblocked: {' '.join(unblocked)}" if unblocked else ""))
 
 
 def cmd_prove(args):
@@ -730,11 +750,12 @@ def cmd_merged(args):
     if not sha:
         raise WkError(f"{args.id}: no branch or commit to check", code=REFUSED,
                       fix=f"wk merged {args.id} --commit <sha of the merged work>")
-    if not gitinfo.is_ancestor(st.cwd, sha, target):
+    refs = _integration_refs(st, target)
+    if not gitinfo.merged_into(st.cwd, sha, refs):
         raise WkError(f"{args.id}: {ref} ({sha[:12]}) is not merged into {target}", code=REFUSED,
                       fix=f"merge it first (git merge {ref}), or for a squash merge: wk close {args.id} --reason done --proof trailer:{target}")
     ns = argparse.Namespace(id=args.id, reason="done", proof=[f"commit:{sha}"], by=None, why=f"merged into {target}",
-                            learned=args.learned, if_rev=None, unmerged=False, json=args.json)
+                            learned=args.learned, if_rev=None, unmerged=False, json=args.json, refs=refs)
     return cmd_close(ns)
 
 
@@ -1140,6 +1161,7 @@ def _timed(fn, argv):
     import time
     from . import lock
     spent = {"git": [0.0, 0], "fsync": [0.0, 0], "lock": [0.0, 0]}
+    calls = []
 
     def wrap(f, k):
         def g(*a, **kw):
@@ -1147,8 +1169,12 @@ def _timed(fn, argv):
             try:
                 return f(*a, **kw)
             finally:
-                spent[k][0] += time.monotonic() - t
+                dt = time.monotonic() - t
+                spent[k][0] += dt
                 spent[k][1] += 1
+                if k == "git":
+                    argv = a[0] if a and isinstance(a[0], (list, tuple)) else []
+                    calls.append((dt, " ".join(str(x) for x in argv[:3])))
         return g
     saved = (subprocess.run, os.fsync, lock.GroupLock.acquire)
     subprocess.run, os.fsync = wrap(subprocess.run, "git"), wrap(os.fsync, "fsync")
@@ -1160,10 +1186,16 @@ def _timed(fn, argv):
         subprocess.run, os.fsync, lock.GroupLock.acquire = saved
         sys.stderr.write(f"wk timing: {time.monotonic() - t0:.2f} s total; " + "; ".join(
             f"{k} {v[0]:.2f} s in {v[1]}" for k, v in spent.items()) + "\n")
+        if calls:
+            sys.stderr.write("wk timing git calls: " + "; ".join(
+                f"{c} {dt * 1000:.0f} ms" for dt, c in sorted(calls, reverse=True)) + "\n")
 
 
 def main(argv=None):
     argv = list(sys.argv[1:] if argv is None else argv)
+    if argv[:1] == ["_autopush"] and len(argv) == 2:  # the detached background push (autopush.py)
+        from . import autopush
+        return autopush.work(argv[1])
     if os.environ.get("WK_TIMING") and not os.environ.get("_WK_TIMED"):
         os.environ["_WK_TIMED"] = "1"
         try:
