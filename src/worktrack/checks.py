@@ -114,6 +114,11 @@ def check(st, t, hours=None):
                                "finish, close or park work before starting more (wk now)"))
     problems += stale(st, rows, t, hours)
     problems += orphan_worktrees(st, rows)
+    try:  # proofs of recent done items must be on the integration target (FORMAT 15.1); never breaks the check
+        from .commands.proofs import check_problems
+        problems += check_problems(st, rows)
+    except Exception:
+        pass
     return problems
 
 
