@@ -705,3 +705,20 @@ Both keys are optional; a store without them behaves as before.
   (`wk mirror --show <path>`, then `wk mirror --force <path>`). A missing file is created.
   `wk mirror` regenerates all; `--add <path> "<view>"` and `--remove <path>` edit `config.toml` in place
   (comments kept). Mirrors never commit anything.
+
+### 15.18 Import field help, group fork guard
+
+**Import field help.** `wk import --help` lists the allowed `--map` fields and sections. `wk import
+--show-map-fields [--kind K]` prints them per kind (all kinds without `--kind`; `--json` gives
+`{kind: {fields, sections}}`) and exits 0. Every import error about an unknown field or a misplaced
+section names the column, the kind and the allowed list, with a fix line. Field names, `section:<Name>`
+names and column names in `--map` are matched ignoring case and surrounding space, and are mapped to the
+canonical spelling.
+
+**Group fork guard.** A command that would create a group by name (`wk new -g`, `wk mv`, `wk split`,
+`wk import -g`) is refused (REFUSED) when the group does not exist yet and either (a) `groups/<key>/`
+already holds groups (a flat `k3.md` would fork `k3/deliver.md`, `k3/predict.md`), or (b) a sibling of the
+same name in a near form exists (case, `-`, `_`, `.` ignored: `k-3` for `k3`). The fix line names the
+existing groups and `--new-group`, which allows the creation. Nesting a new child under an existing flat
+group (`k3/x` while `k3.md` exists) is normal and allowed; existing groups are never refused. One helper,
+`Store.check_new_group(key, allow_new)`.
