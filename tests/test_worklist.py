@@ -106,12 +106,13 @@ def test_integration_queue(wk, repo, monkeypatch):
     wk("claim", i, "--lane", "alpha")
     assert wk("submit", i, "--waits-on", "gate").code == 0
     s = sections(wk)
-    assert s["INTEGRATION QUEUE"][0].startswith(f"1. feat/ship · {i} ") and "ready no · waits-on gate" in s["INTEGRATION QUEUE"][0]
+    assert s["INTEGRATION QUEUE"][0].startswith(f"1. feat/ship · {i} ") and "waits-on gate" in s["INTEGRATION QUEUE"][0]
     assert s["ACTIVE"] == []
     _, d = wk.j("queue")
     assert d["items"][0]["id"] == i and d["items"][0]["ready"] is False
+    assert d["items"][0]["why"] == ["waits on gate", "not pushed"]  # readiness is defined and explained
     wk("submit", i, "--waits-on", "none")
-    assert wk.j("queue")[1]["items"][0]["ready"] is True
+    assert wk.j("queue")[1]["items"][0]["why"] == ["not pushed"]
 
 
 def test_check_orphan_worktree_and_stale_lease(wk, repo, monkeypatch):
@@ -145,3 +146,90 @@ def test_legacy_works_md_migrates(wk):
     assert code == 6 and any(p["code"] == "legacy-worklist" for p in d["problems"])
     assert wk("fsck", "--repair").code == 0
     assert not (wk.store / "WORKS.md").exists() and (wk.store / "WORKLIST.md").exists()
+
+
+def test_close_done_of_queued_item_needs_merge(wk, repo, monkeypatch):
+    i = new(wk, "Queued work")
+    wt = worktree(repo, "wt-q", "feat/q")
+    monkeypatch.chdir(wt)
+    (wt / "q.txt").write_text("q\n")
+    git(wt, "add", "q.txt")
+    git(wt, "commit", "-q", "-m", "feat: q")
+    sha = git(wt, "rev-parse", "HEAD")
+    wk("claim", i, "--lane", "alpha")
+    wk("submit", i, "--waits-on", "owner-word")
+    r = wk("close", i, "--reason", "done", "--proof", f"commit:{sha}")
+    assert r.code == 5 and f"wk merged {i}" in r.err  # not merged: stays in the queue
+    assert any(i in ln for ln in sections(wk)["INTEGRATION QUEUE"])
+    r = wk("merged", i)
+    assert r.code == 5 and "not merged" in r.err
+    git(repo, "merge", "-q", "--ff-only", "feat/q")
+    assert wk("merged", i).code == 0
+    assert wk.j("show", i)[1]["state"] == "done"
+    assert sections(wk)["INTEGRATION QUEUE"] == []
+
+
+def test_close_unmerged_override_is_journalled(wk, repo, monkeypatch):
+    i = new(wk, "Override")
+    monkeypatch.chdir(worktree(repo, "wt-o", "feat/o"))
+    wk("claim", i, "--lane", "alpha")
+    wk("submit", i)
+    sha = git(repo, "rev-parse", "feat/o")
+    assert wk("close", i, "--reason", "done", "--proof", "unverified:manual", "--unmerged").code == 5  # needs --why
+    assert wk("close", i, "--reason", "done", "--proof", "unverified:manual", "--unmerged", "--why", "shipped elsewhere").code == 0
+    ev = [json.loads(l) for p in (wk.store / "journal").rglob("*.jsonl") for l in p.read_text().splitlines()]
+    assert any(e.get("override") == "unmerged" and e["id"] == i for e in ev)
+
+
+def test_parked_blocked_and_queued_worktrees_are_not_orphans(wk, repo, monkeypatch):
+    a, b, c = new(wk, "Parked"), new(wk, "Queued"), new(wk, "Blocked")
+    for item, name in ((a, "wt-p"), (b, "wt-i"), (c, "wt-b")):
+        monkeypatch.chdir(worktree(repo, name, f"feat/{name}"))
+        wk("claim", item, "--lane", name)
+    monkeypatch.chdir(repo.parent / "wt-p")
+    wk("park", a, "--resume", "next", "--until", "date:2030-01-01")
+    monkeypatch.chdir(repo.parent / "wt-i")
+    wk("submit", b, "--waits-on", "review")
+    monkeypatch.chdir(repo.parent / "wt-b")
+    wk("park", c, "--blocked-by", a, "--resume", "waits for a")
+    _, d = wk.j("check")
+    assert not any(p["code"] == "orphan-worktree" for p in d["problems"]), d
+
+
+def test_reassign_active_needs_resume_and_keeps_prev_worktree(wk, repo, monkeypatch):
+    i = new(wk, "In progress")
+    wt = worktree(repo, "wt-r", "feat/r")
+    monkeypatch.chdir(wt)
+    wk("claim", i, "--lane", "alpha")
+    r = wk("reassign", i, "--lane", "beta", "--why", "alpha overloaded")
+    assert r.code == 5 and "--resume" in r.err
+    assert wk("reassign", i, "--lane", "beta", "--why", "alpha overloaded", "--resume", "next: step 4").code == 0
+    _, d = wk.j("show", i, "-l", "2")
+    assert f"prev-worktree: {wt} @ feat/r" in d["text"] and "next: step 4" in d["text"]
+    assert f"was in {wt} @ feat/r" in sections(wk)["QUEUE"][0]
+    _, d = wk.j("check")
+    assert not any(p["code"] == "orphan-worktree" for p in d["problems"])
+
+
+def test_block_unclaimed_items_without_resume(wk):
+    dep = new(wk, "Dependency")
+    code, d = wk.j("new", "Later", "--blocked-by", dep)
+    assert code == 0
+    later = d["id"]
+    assert wk.j("show", later)[1]["state"] == "blocked"
+    other = new(wk, "Other")
+    assert wk("block", other, "--by", dep, "--reason", "needs the dependency").code == 0
+    assert any(other in ln and "needs the dependency" in ln for ln in sections(wk)["BLOCKED / PARKED"])
+    assert wk("claim", other).code == 5
+    x = new(wk, "Unclaimed park")
+    r = wk("park", x, "--until", "date:2030-01-01")
+    assert r.code == 5 and "since the claim" not in r.err
+
+
+def test_worklist_timestamps_carry_zone_and_lease_seconds(wk, repo, monkeypatch):
+    i = new(wk, "Zoned")
+    monkeypatch.chdir(worktree(repo, "wt-z", "feat/z"))
+    assert wk("claim", i, "--lane", "alpha", "--lease", "30s").code == 0
+    line = sections(wk)["ACTIVE"][1]
+    import re
+    assert re.search(r"since \d\d-\d\dT\d\d:\d\dZ / last \d\d-\d\dT\d\d:\d\dZ", line), line
