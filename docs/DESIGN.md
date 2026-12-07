@@ -288,3 +288,69 @@ Where phase 1 **deviates from the design**:
   scan are the baseline).
 - Importers for existing trackers, an HTML dashboard (timeline, progress, orphans, decision ledger),
   a daily digest, journal compaction, and packaging for other projects.
+
+## 12. Format 2
+
+Format 2 adds an option pool, research cards, scoring, an archive and an evidence registry. Every
+rule is a journalled, explicit command with a reason. The exact contract is in FORMAT.md §15; this
+section gives the reasons. A format 1 store stays readable, and `wk fsck --repair` migrates it.
+
+**Pool and commitment point (§15.1).** Undecided work is an `option`. `wk commit` moves it to
+`open`, and that is the commitment point. Only then does it take a queue place, a WIP slot or a
+claim. Why: an idea must not look like a promise. A `shelved` option is set aside with a trigger
+that says when to look again. Why: deferring is a decision with a reason and a way back.
+
+**Kinds and kind sections (§15.3).** The kind picks the sections a card has. A hypothesis has a
+claim, a prediction and a kill criterion. An experiment has a method and a result. Why: a research
+claim is only useful when the test that could refute it is written down before the result is known.
+
+**Verdicts, evidence and re-review (§15.4).** A verdict is set by a command, with a confidence and a
+reason. Evidence is added for or against a hypothesis, by finding id. A refuted hypothesis stays
+live, because its consequences still need work. Why: a judgement must trace back to its reasons.
+When a hypothesis changes, every item that depends on it gets a `review-due` flag. It stays until
+someone clears it. Why: changed evidence must reach the work built on it, and nothing is re-checked
+silently.
+
+**Shrink and archive on close (§15.6).** A close writes the full card to `archive/<year>/`, then
+shrinks the live card to its identity and close fields. Why: live files stay short to read, and
+nothing is lost. `wk show --full` and `wk reopen` restore the card, and the journal can rebuild both
+files. Live cards never shrink.
+
+**Scoring and ordering (§15.7).** A formula combines four 1-5 fields: value, odds, cost and info.
+`odds` is the chance that an item works. It is not the verdict `confidence`, which is the belief that
+a claim holds. Why: two different numbers get two different names, so a plan score cannot be read as
+a research belief. `wk rerank --suggest` shows the moves first. `--apply` needs a `--why`. Why: a
+formula proposes an order, and a person or agent accepts it on the record.
+
+**Portfolio (§15.8).** Counts show the split of explore and exploit items against a target share.
+Why: drift becomes visible. The count reports the drift and does not block a claim.
+
+**Views (§15.9).** The pool, tree and research views only read. Each line carries an id, so a reader
+can open the exact card. Why: the reading rule of section 4 still holds.
+
+**Import (§15.10).** Rows from a CSV or Markdown table become options. Each one keeps a `source`
+pointer, and a re-run skips rows already imported. Why: moving old lists in must not create
+duplicates, and the origin of every item stays visible. Imports start as options, so none is
+committed by accident.
+
+**The journal `why` (§15.11).** A state, priority, owner or verdict change carries a `why`. It is
+stored in the event and in the log line. Why: this is the owner principle in one field.
+`wk changes --since` lists those changes with their reasons.
+
+**Lane lock (§15.12).** A claim, or a move into `active`, takes a store-wide lock before the group
+lock. It recounts the lane's WIP under that lock. Why: two sessions that claim on different groups
+must not both take the last slot. The lock order is fixed, so the two locks cannot deadlock.
+
+**Evidence registry (§15.13).** A record logs one measurement or observation once. It keeps the
+conditions, the method and the hashes of its artifacts, and it links to the items it supports. Records
+are append-only. A correction is a new record that names the old one as superseded. Why: a measured
+number is a fact about one moment. Editing it later would make old decisions look based on numbers
+that were never measured. Records are never live and never queued. `wk evidence compare` marks a pair
+as not comparable when the conditions differ, so the difference is not hidden.
+
+**Links, anchors and INDEX.md (§15.14).** A reference points to a file span, by line range or by
+heading. It stores a short hash of that span. When the hash no longer matches, `wk check` looks for
+the same lines elsewhere, then for the heading. `wk fsck --repair` writes the new anchor, and the
+journal records it. Why: a link that silently points at the wrong line is a lie. A broken link must be
+loud. `INDEX.md` is the one entry point for an agent that has no item id. Its size is bounded, so
+reading stays cheap.

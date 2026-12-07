@@ -48,9 +48,53 @@ wk submit mp-7k2qf3 --waits-on review                    # into the integration 
 wk close mp-7k2qf3 --reason done --proof trailer:main   # commit carrying 'Work: mp-7k2qf3'
 ```
 
-Commands: `init new show resume list lanes queue ls now alloc claim reassign order park submit
-close prove note mv split find check fsck trailers` (bare `wk` = `wk list`).
-Every command takes `--json`. Exit codes: 0 ok, 1 internal error, 2 usage, 3 not found,
+| Command | What it does |
+|---|---|
+| `init` | create a .works store here |
+| `new` | create an item |
+| `show` | show a card at a reading tier: -l 0 line, 1 head, 2 full card |
+| `resume` | the resume read (card, ancestors, events, git state), or --set/--append |
+| `ls` | list items (live by default) |
+| `now` | what needs attention: stale work first, then claims, review, resurfacing, open |
+| `claim` | claim an item (one claim wins; takeover needs --takeover --why) |
+| `park` | park (or block) an item: needs a Resume and a resurface trigger |
+| `close` | close an item: done (with proof), dropped, superseded or duplicate |
+| `merged` | close a queued item as done once its branch is merged into the integration target |
+| `prove` | mark close-when criterion N as proven |
+| `note` | append a log note (or --when criterion, --link) |
+| `mv` | move an item to another group (its id never changes) |
+| `split` | move cards from one group to a new one, by parent or by ids |
+| `find` | search cards (ids, titles, text); prints L0 lines with file:range |
+| `check` | lint: budgets, hand edits, stale work (exit 6 on problems) |
+| `fsck` | verify the store; --repair finishes interrupted writes and rebuilds from the journal |
+| `list` | the worklist: ACTIVE by lane, QUEUE, BLOCKED / PARKED, INTEGRATION QUEUE |
+| `lanes` | per-lane load against its WIP limit |
+| `queue` | the integration queue: finished branches waiting to merge |
+| `alloc` | (lead) allocate an item to a lane |
+| `reassign` | (lead) move an item to another lane, releasing its claim (journalled) |
+| `block` | mark an unclaimed item blocked by other items (no Resume needed) |
+| `order` | move an item in the queue (journalled) |
+| `submit` | put the item's branch into the integration queue |
+| `trailers` | list commits carrying 'Work: <id>' trailers |
+| `idea` | put an idea in the pool (= new --option --kind idea) |
+| `commit` | commit a pool item (option or shelved) to the queue: it becomes open |
+| `pool` | list options by score (--all adds shelved ones with their trigger) |
+| `verdict` | set a hypothesis verdict (open, supported, refuted, inconclusive) with confidence |
+| `evidence` | record a finding as evidence for or against a hypothesis |
+| `reviewed` | clear review-due (one --cause "<cause> <id>", or all) |
+| `score` | score an item: --value/--odds/--cost/--info (1-5) and --mode, journalled with --why |
+| `rerank` | suggest or apply moves that sort scored items by score (queue or pool) |
+| `changes` | list state, rank, verdict, confidence, lane, claim and review-due changes |
+| `portfolio` | count active and open items by mode against the explore target |
+| `tree` | an item and its descendants by parent, indented (--depth N, default 6) |
+| `research` | hypotheses with verdict, confidence trend and evidence counts |
+| `import` | import rows of a CSV or Markdown table as items (source keeps re-runs idempotent) |
+| `reopen` | reopen a closed item (restores the archived card) or move a shelved item back to option |
+| `link` | link an item to a file span (--ref path[#anchor]) or to another item/group (--related) |
+| `unlink` | remove a ref or related link (needs --why) |
+| `measure` | log a measurement or piece of evidence as an append-only record, with its conditions |
+
+Bare `wk` = `wk list`. Every command takes `--json`. Exit codes: 0 ok, 1 internal error, 2 usage, 3 not found,
 4 conflict (lock, claim, revision), 5 refused (a rule), 6 problems found (`check`, `fsck`).
 Every error prints the command that fixes it.
 
