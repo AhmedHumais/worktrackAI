@@ -687,3 +687,21 @@ Generated files (derived, regenerated on every write like WORKLIST.md; never edi
   `## Registers` (one line per register file with counts), `## Evidence` (one line per series:
   latest record link, verdict, headline metrics), `## Pool` (option count, top 5 by score). Bounded
   by `[budgets] index_lines` (default 150); overflow ends with `… more: wk ls`.
+
+### 15.15 Stores outside the code repository, and mirrors (config.toml, optional keys)
+
+Both keys are optional; a store without them behaves as before.
+
+- `[project] code_root = "<absolute path>"`: the code repository whose refs, branches and `refs` paths wk
+  resolves. Written by `wk init --store <dir>`. Absent: derived from the working directory (git top level).
+  A store created with `--store` lives in `<dir>` itself (no `.works` folder), has `[git] autocommit = false`
+  (with `--git`: `<dir>` is its own repository with autocommit), and nothing is written into the code
+  repository. Find it with `WK_STORE=<dir>` (shell or agent environment).
+- `[mirror]`: `"<path, relative to the code root or absolute>" = "<view command line>"`. After every write
+  wk regenerates each file from the view's text output. Allowed views (read-only whitelist): `list`, `pool`,
+  `research`, `now`, `tree`, `context`, `evidence ls`. First line of a file:
+  `<!-- wk-mirror sha=<16 hex of the body> view="..." ... -->`. A file whose body no longer matches that
+  hash (or a file without the header) is never overwritten: `wk check` reports `mirror-edited`
+  (`wk mirror --show <path>`, then `wk mirror --force <path>`). A missing file is created.
+  `wk mirror` regenerates all; `--add <path> "<view>"` and `--remove <path>` edit `config.toml` in place
+  (comments kept). Mirrors never commit anything.

@@ -106,6 +106,9 @@ def check(st, t, hours=None):
                                "finish, close or park work before starting more (wk now)"))
     problems += stale(st, rows, t, hours)
     problems += orphan_worktrees(st, rows)
+    if st.cfg.get("mirror"):
+        from .commands import mirror
+        problems += mirror.problems(st)
     return problems
 
 

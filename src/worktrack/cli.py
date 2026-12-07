@@ -25,10 +25,15 @@ from .commands.archive import close_put
 def cmd_init(args):
     cwd = os.getcwd()
     base = gitinfo.toplevel(cwd) or cwd
+    if args.store and (args.embedded or args.agent_files):
+        raise WkError("--store keeps everything out of the code repository", code=USAGE,
+                      fix="drop --embedded / --agent-files (put the wk rules in the harness instructions yourself)")
+    if args.git and not args.store:
+        raise WkError("--git belongs to --store", code=USAGE, fix="wk init --store <dir> --git")
     prefix = args.prefix or (re.sub(r"[^a-z]", "", os.path.basename(base).lower())[:2] or "wk")
     try:
         st = Store.init(cwd, prefix, args.name or os.path.basename(base), "embedded" if args.embedded else "own",
-                        args.profile)
+                        args.profile, store_dir=args.store, git=args.git)
     except WkError as e:
         if not (args.agent_files and e.code == REFUSED):
             raise
@@ -38,6 +43,7 @@ def cmd_init(args):
     files = hooks.write_agent_files(base) if args.agent_files else []
     emit(args, {"root": str(st.root), "prefix": prefix, "profile": args.profile, "agent_files": files},
          f"initialised {st.root} (prefix {prefix}, mode {'embedded' if args.embedded else 'own'})"
+         + (f"; export WK_STORE={st.root} so wk finds it (shell or agent environment)" if args.store else "")
          + (f"; wrote {', '.join(files) or 'agent files (unchanged)'}" if args.agent_files else ""))
 
 
@@ -848,6 +854,9 @@ def build_parser():
     sp.add_argument("--embedded", action="store_true", help="track the store in the code repository")
     sp.add_argument("--profile", choices=["software", "research", "both"], default="both",
                     help="which item kinds to enable (default both)")
+    sp.add_argument("--store", metavar="DIR",
+                    help="create the store in DIR outside the code repository (no commit there, nothing written there); find it with WK_STORE")
+    sp.add_argument("--git", action="store_true", help="with --store: DIR becomes its own small git repository with autocommit")
     sp.add_argument("--agent-files", action="store_true",
                     help="also write the wk block into AGENTS.md (and @AGENTS.md into a missing CLAUDE.md)")
 

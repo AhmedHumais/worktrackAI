@@ -50,6 +50,9 @@ class Store:
             raise WkError(f"store format {self.format} is newer than this wk (format {FORMAT})", code=REFUSED,
                           fix="upgrade wk")
         top = gitinfo.toplevel(self.cwd)
+        cr = self.cfg["project"].get("code_root")  # a store outside the code repository names it (FORMAT 15.15)
+        if cr and os.path.isdir(cr):
+            top = str(cr)
         self.code_root = top
         self.writer = slug(os.environ.get("WK_WRITER") or
                            f"{socket.gethostname()}-{os.path.basename(top or self.cwd)}-{sha(top or self.cwd, 4)}")
@@ -77,25 +80,30 @@ class Store:
                       fix="wk init --prefix <short-project-code>")
 
     @classmethod
-    def init(cls, cwd, prefix, name, mode="own", profile="both"):
+    def init(cls, cwd, prefix, name, mode="own", profile="both", store_dir=None, git=False):
+        """`store_dir`: a store outside the code repository (nothing in the repository is touched);
+        autocommit is then off unless `git` (the store directory becomes its own small repository)."""
         base = Path(gitinfo.toplevel(str(cwd)) or cwd)
-        root = base / STORE_DIR
+        root = Path(store_dir).expanduser().resolve() if store_dir else base / STORE_DIR
         if (root / "config.toml").exists():
             raise WkError(f"a store already exists at {root}", code=REFUSED, fix="wk fsck   (to check the existing store)")
         if not re.fullmatch(r"[a-z][a-z0-9]{0,7}", prefix):
             raise WkError(f"bad prefix '{prefix}'", code=USAGE, fix="wk init --prefix ab   (1-8 lower-case letters/digits)")
         for d in ["groups", "registers", "journal"]:
             (root / d).mkdir(parents=True, exist_ok=True)
-        atomic_write(root / "config.toml", config.render(name, prefix, mode, profile))
+        outside = bool(store_dir)
+        atomic_write(root / "config.toml", config.render(
+            name, prefix, mode, profile, autocommit=git if outside else None,
+            code_root=str(base.resolve()) if outside else None))
         atomic_write(root / ".gitignore", GITIGNORE)
         st = cls(root, cwd)
         st.regen_works()
-        if mode == "own":
+        if mode == "own" and (git or not outside):
             own_top = gitinfo.toplevel(str(root))
             if not own_top or Path(own_top).resolve() != root.resolve():
                 subprocess.run(["git", "init", "-q"], cwd=root, check=True)  # else: already its own checkout
             exclude = base / ".git" / "info" / "exclude"
-            if exclude.parent.exists():
+            if not outside and exclude.parent.exists():
                 txt = exclude.read_text() if exclude.exists() else ""
                 if "/.works/" not in txt.split("\n"):
                     with open(exclude, "a") as f:
@@ -296,6 +304,9 @@ class Store:
                 legacy.unlink()
         finally:
             lock.release()
+        if self.cfg.get("mirror"):
+            from .commands import mirror
+            mirror.run_all(self, quiet=True)
 
     @contextmanager
     def lane_lock(self):
