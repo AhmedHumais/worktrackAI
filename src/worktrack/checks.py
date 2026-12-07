@@ -1,0 +1,191 @@
+"""`wk check` (the lint: budgets, hand edits, stale work) and `wk fsck` (consistency and repair)."""
+import datetime as dt
+import os
+import re
+
+from . import gitinfo, journal
+from .card import FREE_SECTIONS, LIVE_STATES, apply_event
+from .lock import is_stale, read_lock
+from .store import short_group
+from .util import parse_ts, tokens
+
+
+def _p(code, cid, msg, fix, group=None):
+    return {"code": code, "id": cid, "msg": msg, "fix": fix, "group": short_group(group) if group else None}
+
+
+def stale(st, rows, t, hours=None):
+    """Stale live cards: claimed with no event for N hours, parked with no resurface trigger, a claim
+    whose branch is gone, a branch with commits newer than the last Resume write."""
+    hours = hours if hours is not None else st.cfg["claims"]["stale_hours"]
+    out = []
+    branch_cache = {}
+    for cid, r in rows.items():
+        if r["state"] not in LIVE_STATES:
+            continue
+        if r["claim"]:
+            try:
+                age = t - parse_ts(r["updated"])
+            except ValueError:
+                age = dt.timedelta(0)
+            if age > dt.timedelta(hours=hours):
+                out.append(_p("stale-claim", cid, f"claimed by {r['claim']}, no event for {age.total_seconds() / 3600:.0f} h",
+                              f"wk resume {cid} --set \"<where it stands>\"   (or: wk park {cid} ...)", r.get("group")))
+        if r["state"] in ("parked", "blocked") and not r["resurface"]:
+            out.append(_p("parked-no-trigger", cid, "parked without a resurface trigger",
+                          f"wk park {cid} --until date:YYYY-MM-DD|after:<id>|event:<text>", r.get("group")))
+        b = r.get("branch")
+        if b and st.code_root and r["state"] in ("active", "review", "pending-merge", "parked", "blocked"):
+            if b not in branch_cache:
+                branch_cache[b] = (gitinfo.ref_exists(st.cwd, b), gitinfo.commit_time(st.cwd, b))
+            exists, ctime = branch_cache[b]
+            if not exists:
+                out.append(_p("ref-missing", cid, f"branch {b} of this card does not exist",
+                              f"wk note {cid} \"branch {b} gone: <what happened>\"   (then claim, park or close it)",
+                              r.get("group")))
+    return out
+
+
+def check(st, t, hours=None):
+    problems = []
+    b = st.cfg["budgets"]
+    rows = {}
+    for key in st.group_keys():
+        g = st.read_group(key)
+        for e in g.errors:
+            problems.append(_p("format", None, f"{st.rel(key)}: {e}", "wk fsck --repair", key))
+        _, idx = st.read_idx(key)
+        live = 0
+        for c in g.cards:
+            if c.fields.get("hash") != c.struct_hash():
+                problems.append(_p("hand-edit-structured", c.id, f"a structured line of {c.id} was edited by hand",
+                                   f"wk fsck --repair   (restores it from the journal), then change it with wk", key))
+            row = idx.get(c.id)
+            if row and row["rev"] == str(c.rev) and row["sechash"] != c.section_hashes():
+                problems.append(_p("hand-edit-pending", c.id, "free text edited by hand, not yet absorbed",
+                                   f"wk show {c.id}   (absorbs it as a note event)", key))
+            if not c.live:
+                continue
+            live += 1
+            n = tokens(c.render())
+            if n > b["card_tokens"]:
+                problems.append(_p("budget-card", c.id, f"card is {n} tokens (budget {b['card_tokens']})",
+                                   f"shorten Summary/Resume/Links of {c.id}", key))
+            for s, lim in (("Summary", b["summary_lines"]), ("Resume", b["resume_lines"]),
+                           ("Log", b["log_entries"])):
+                k = len([x for x in c.sections.get(s, "").split("\n") if x.strip()])
+                if k > lim:
+                    problems.append(_p(f"budget-{s.lower()}", c.id, f"{s} has {k} lines (budget {lim})",
+                                       f"shorten the {s} section of {c.id}", key))
+        if live > b["group_cards"]:
+            problems.append(_p("budget-group-cards", None, f"{st.rel(key)} has {live} live cards (budget {b['group_cards']})",
+                               f"wk split {short_group(key)} <new-group> --parent <epic-id>", key))
+        size = len(getattr(g, "text", "").encode("utf-8"))
+        if size > b["group_kb"] * 1024:
+            problems.append(_p("budget-group-kb", None, f"{st.rel(key)} is {size // 1024} KB (budget {b['group_kb']})",
+                               f"wk split {short_group(key)} <new-group> --ids <id>...", key))
+        for cid, r in st.idx_rows(g).items():
+            r["group"] = key
+            rows[cid] = r
+    works = st.root / "WORKS.md"
+    if works.exists():
+        n = len(works.read_text(encoding="utf-8").split("\n"))
+        if n > b["works_lines"]:
+            problems.append(_p("budget-works", None, f"WORKS.md has {n} lines (budget {b['works_lines']})",
+                               "finish, close or park work before starting more (wk now)"))
+    problems += stale(st, rows, t, hours)
+    return problems
+
+
+def replay(st):
+    """Rebuild every card from the journal: {id: (group key, card, last event)}."""
+    evs = [e for e in journal.events(st.root) if e.get("id") and e.get("fields")]
+    evs.sort(key=lambda e: (e["id"], int(e["fields"].get("rev", 0)), e.get("ts", "")))
+    out = {}
+    keep = st.cfg["budgets"]["log_entries"]
+    for e in evs:
+        prev = out.get(e["id"])
+        card = apply_event(prev[1] if prev else None, e, keep)
+        out[e["id"]] = (e["group"], card, e)
+    return out
+
+
+def fsck(st, repair=False):
+    """Check (and with repair=True fix) locks, temp files, sentinels, .idx sidecars, journal replay,
+    structured hand edits and WORKS.md. Returns (problems, repaired)."""
+    problems, repaired = [], []
+    for p in list(st.root.rglob("*.lock")):
+        info = read_lock(p)
+        if is_stale(info, 120, p):
+            pending = f" with an unfinished write {info.get('txn')}" if info and info.get("txn") else ""
+            problems.append(_p("stale-lock", None, f"stale lock {p.relative_to(st.root)}{pending}", "wk fsck --repair"))
+    for p in list(st.root.rglob("*.tmp")):
+        problems.append(_p("temp-file", None, f"leftover temp file {p.relative_to(st.root)}", "wk fsck --repair"))
+        if repair:
+            p.unlink()
+            repaired.append(f"removed {p.relative_to(st.root)}")
+    keys = st.group_keys()
+    rp = replay(st)
+    rp_keys = {g for g, _, _ in rp.values()}
+    seen = {}
+    for key in keys:
+        g = st.read_group(key)
+        for e in g.errors:
+            problems.append(_p("format", None, f"{st.rel(key)}: {e}", "wk fsck --repair", key))
+        head, idx = st.read_idx(key)
+        if head is None or head.get("sha") != _sha16(g.text) or set(idx) != {c.id for c in g.cards}:
+            problems.append(_p("idx-stale", None, f"{st.rel(key)[:-3]}.idx is missing or stale", "wk fsck --repair", key))
+        for c in g.cards:
+            if c.id in seen:
+                problems.append(_p("duplicate-id", c.id, f"{c.id} is in {seen[c.id]} and {key}", "wk fsck --repair", key))
+            seen[c.id] = key
+            if c.fields.get("hash") != c.struct_hash():
+                problems.append(_p("hand-edit-structured", c.id, f"structured line of {c.id} edited by hand",
+                                   "wk fsck --repair", key))
+            r = rp.get(c.id)
+            if r and int(r[1].fields["rev"]) > c.rev:
+                problems.append(_p("behind-journal", c.id, f"{c.id} is at rev {c.rev}, the journal at {r[1].fields['rev']}",
+                                   "wk fsck --repair", key))
+            elif r and int(r[1].fields["rev"]) < c.rev:
+                problems.append(_p("journal-missing", c.id, f"{c.id} rev {c.rev} is newer than its journal (rev "
+                                   f"{r[1].fields['rev']}); was the journal synced?", "wk sync   (phase 2)", key))
+    for cid, (gk, card, _) in rp.items():
+        if cid not in seen:
+            problems.append(_p("card-missing", cid, f"{cid} is in the journal but in no group file", "wk fsck --repair", gk))
+    works = st.root / "WORKS.md"
+    if not works.exists() or works.read_text(encoding="utf-8") != st.render_works():
+        problems.append(_p("works-stale", None, "WORKS.md does not match the group files", "wk fsck --repair"))
+    if repair:
+        repaired += _repair(st, sorted(set(keys) | rp_keys), rp)
+        remaining, _ = fsck(st, repair=False)
+        return remaining, repaired
+    return problems, repaired
+
+
+def _sha16(text):
+    from .util import sha
+    return sha(text, 16)
+
+
+def _repair(st, keys, rp):
+    done = []
+    with st.write(keys, op="fsck", repair=True) as tx:
+        # cards behind the journal, damaged by hand, or missing: rebuild them from the replay
+        present = {}
+        for key, g in tx.groups.items():
+            for c in g.cards:
+                present[c.id] = (key, c)
+        damaged = {cid for _, cid in tx.damaged}
+        for cid, (gk, card, ev) in rp.items():
+            cur = present.get(cid)
+            if cur is None or cid in damaged or cur[1].rev < card.rev:
+                tx._place(card, cur[0] if cur else None, gk)
+                done.append(f"rebuilt {cid} from the journal (rev {card.fields['rev']})")
+                damaged.discard(cid)
+        for cid in damaged:
+            done.append(f"{cid}: edited by hand and not in the journal; left as is")
+        for key in tx.groups:
+            tx.changed.add(key)  # rewrite every file, .idx and WORKS.md
+        done.append("rewrote group files, .idx sidecars and WORKS.md")
+        tx.events.append(tx._event(op="fsck", id=None, group=None, repaired=done))
+    return done

@@ -1,0 +1,494 @@
+"""The store: a `.works/` folder of group files, their .idx sidecars, WORKS.md and the journal.
+
+Writes go through a transaction (`Store.write`): lock the groups (O_EXCL lock files, sorted order),
+finish any write a dead process left behind, absorb hand edits of free text, then on commit:
+journal intent first (fsync), group files (temp + fsync + rename), .idx sidecars, WORKS.md, and an
+automatic git commit of the store.
+"""
+import getpass
+import json
+import os
+import re
+import socket
+import subprocess
+import time
+from contextlib import contextmanager
+from pathlib import Path
+
+from . import config, gitinfo, ids, journal
+from .card import CLOSED_STATES, FREE_SECTIONS, LIVE_STATES, Card, GroupFile, apply_event, clean
+from .lock import GroupLock
+from .util import (CONFLICT, NOT_FOUND, REFUSED, USAGE, WkError, atomic_write, crash_point, iso, now, sha,
+                   short_ts, slug)
+
+STORE_DIR = ".works"
+IDX_COLS = ["id", "start", "end", "rev", "state", "kind", "rank", "hash", "sechash", "parent", "claim",
+            "lease", "resurface", "closed", "updated", "since", "branch", "title"]
+GROUP_RX = re.compile(r"^[a-z0-9][a-z0-9._-]*(/[a-z0-9][a-z0-9._-]*){0,3}$")
+GITIGNORE = "*.lock\n*.lock.*\n*.tmp\n*.idx\n.index/\n"
+
+
+def short_group(key):
+    return key[len("groups/"):] if key.startswith("groups/") else key
+
+
+class Store:
+    def __init__(self, root, cwd=None):
+        self.root = Path(root)
+        self.cwd = str(cwd or os.getcwd())
+        self.cfg = config.load(self.root / "config.toml")
+        top = gitinfo.toplevel(self.cwd)
+        self.code_root = top
+        self.writer = slug(os.environ.get("WK_WRITER") or
+                           f"{socket.gethostname()}-{os.path.basename(top or self.cwd)}-{sha(top or self.cwd, 4)}")
+        self.session = os.environ.get("WK_SESSION") or f"pid{os.getppid()}"
+        self.agent = clean(os.environ.get("WK_AGENT") or getpass.getuser())
+
+    # --- discovery / init -----------------------------------------------------------
+    @classmethod
+    def discover(cls, cwd=None):
+        cwd = Path(cwd or os.getcwd()).resolve()
+        env = os.environ.get("WK_STORE")
+        if env:
+            if (Path(env) / "config.toml").exists():
+                return cls(env, cwd)
+            raise WkError(f"WK_STORE={env} is not a store", code=NOT_FOUND, fix="unset WK_STORE, or run: wk init")
+        for d in [cwd, *cwd.parents]:
+            if (d / STORE_DIR / "config.toml").exists():
+                return cls(d / STORE_DIR, cwd)
+        common = gitinfo.common_dir(str(cwd))  # a linked worktree shares the main checkout's store
+        if common:
+            main = Path(common).parent / STORE_DIR
+            if (main / "config.toml").exists():
+                return cls(main, cwd)
+        raise WkError("no .works store found here or above", code=NOT_FOUND,
+                      fix="wk init --prefix <short-project-code>")
+
+    @classmethod
+    def init(cls, cwd, prefix, name, mode="own"):
+        base = Path(gitinfo.toplevel(str(cwd)) or cwd)
+        root = base / STORE_DIR
+        if (root / "config.toml").exists():
+            raise WkError(f"a store already exists at {root}", code=REFUSED, fix="wk fsck   (to check the existing store)")
+        if not re.fullmatch(r"[a-z][a-z0-9]{0,7}", prefix):
+            raise WkError(f"bad prefix '{prefix}'", code=USAGE, fix="wk init --prefix ab   (1-8 lower-case letters/digits)")
+        for d in ["groups", "registers", "journal"]:
+            (root / d).mkdir(parents=True, exist_ok=True)
+        atomic_write(root / "config.toml", config.render(name, prefix, mode))
+        atomic_write(root / ".gitignore", GITIGNORE)
+        st = cls(root, cwd)
+        st.regen_works()
+        if mode == "own":
+            own_top = gitinfo.toplevel(str(root))
+            if not own_top or Path(own_top).resolve() != root.resolve():
+                subprocess.run(["git", "init", "-q"], cwd=root, check=True)  # else: already its own checkout
+            exclude = base / ".git" / "info" / "exclude"
+            if exclude.parent.exists():
+                txt = exclude.read_text() if exclude.exists() else ""
+                if "/.works/" not in txt.split("\n"):
+                    with open(exclude, "a") as f:
+                        f.write(("" if txt.endswith("\n") or not txt else "\n") + "/.works/\n")
+        st.autocommit("init", [])
+        return st
+
+    # --- paths and keys -------------------------------------------------------------
+    @property
+    def prefix(self):
+        return self.cfg["project"]["prefix"]
+
+    def norm_group(self, g):
+        g = g.strip().strip("/")
+        if g.endswith(".md"):
+            g = g[:-3]
+        key = g if g.startswith(("groups/", "registers/")) else "groups/" + g
+        if not GROUP_RX.match(key.split("/", 1)[1]):
+            raise WkError(f"bad group name '{g}'", code=USAGE, fix="use lower-case path segments, e.g. core/cli")
+        return key
+
+    def register_key(self, kind, area):
+        return self.norm_group(f"registers/{kind}/{area or 'general'}")
+
+    def group_path(self, key):
+        return self.root / f"{key}.md"
+
+    def idx_path(self, key):
+        return self.root / f"{key}.idx"
+
+    def lock_path(self, key):
+        return self.root / f"{key}.md.lock"
+
+    def group_keys(self):
+        out = []
+        for top in ("groups", "registers"):
+            for p in sorted((self.root / top).rglob("*.md")):
+                out.append(str(p.relative_to(self.root))[:-3].replace(os.sep, "/"))
+        return out
+
+    def rel(self, key):
+        return f"{key}.md"
+
+    # --- reading ----------------------------------------------------------------------
+    def read_group(self, key):
+        p = self.group_path(key)
+        try:
+            text = p.read_text(encoding="utf-8")
+        except FileNotFoundError:
+            text = ""
+        g = GroupFile.parse(key, text)
+        g.text = text
+        return g
+
+    def read_idx(self, key):
+        """(header dict, {id: row}) or (None, {}) when missing."""
+        try:
+            lines = self.idx_path(key).read_text(encoding="utf-8").split("\n")
+        except FileNotFoundError:
+            return None, {}
+        head = dict(kv.split("=", 1) for kv in lines[0].split()[3:]) if lines and lines[0].startswith("# wk-idx") else {}
+        rows = {}
+        for ln in lines[2:]:  # line 1: header, line 2: column names
+            if not ln or ln.startswith("#"):
+                continue
+            cols = ln.split("\t")
+            row = dict(zip(IDX_COLS, cols + [""] * (len(IDX_COLS) - len(cols))))
+            rows[row["id"]] = row
+        return head, rows
+
+    @staticmethod
+    def idx_rows(g):
+        rows = {}
+        for c in g.cards:
+            s, e = g.ranges[c.id]
+            f = c.fields
+            rows[c.id] = {"id": c.id, "start": str(s), "end": str(e), "rev": str(c.rev), "state": c.state,
+                          "kind": f.get("kind", "work"), "rank": f.get("rank", ""), "hash": f.get("hash", ""),
+                          "sechash": c.section_hashes(), "parent": f.get("parent", ""), "claim": f.get("claim", ""),
+                          "lease": f.get("lease", ""), "resurface": f.get("resurface", ""),
+                          "closed": f.get("closed", ""), "updated": f.get("updated", ""), "since": f.get("since", ""),
+                          "branch": f.get("branch", ""), "title": c.title}
+        return rows
+
+    def write_idx(self, key, g, text):
+        p = self.group_path(key)
+        stt = p.stat()
+        head = f"# wk-idx 1 size={stt.st_size} mtime={stt.st_mtime_ns} sha={sha(text, 16)}"
+        rows = self.idx_rows(g)
+        body = ["\t".join(r[c].replace("\t", " ") for c in IDX_COLS) for r in rows.values()]
+        atomic_write(self.idx_path(key), "\n".join([head, "\t".join(IDX_COLS)] + body) + "\n", durable=False)
+
+    def fresh_rows(self, key):
+        """Index rows for a group, re-parsed from the file when the .idx is missing or stale."""
+        head, rows = self.read_idx(key)
+        p = self.group_path(key)
+        try:
+            stt = p.stat()
+        except FileNotFoundError:
+            return {}
+        if head and head.get("size") == str(stt.st_size) and head.get("mtime") == str(stt.st_mtime_ns):
+            return rows
+        return self.idx_rows(self.read_group(key))
+
+    def all_rows(self):
+        out = {}
+        for key in self.group_keys():
+            for cid, row in self.fresh_rows(key).items():
+                row["group"] = key
+                out[cid] = row
+        return out
+
+    def group_of(self, cid):
+        for key in self.group_keys():
+            if cid in self.fresh_rows(key):
+                return key
+        raise WkError(f"no item {cid}", code=NOT_FOUND, fix=f"wk find {cid}   (or: wk ls --all)")
+
+    def load_card(self, cid):
+        """(card, group key, GroupFile) for reading; absorbs pending hand edits first."""
+        key = self.group_of(cid)
+        g = self.read_group(key)
+        c = g.get(cid)
+        if c is None:
+            raise WkError(f"no item {cid}", code=NOT_FOUND, fix=f"wk fsck --repair")
+        if c.fields.get("hash") != c.struct_hash():
+            raise WkError(f"{cid}: a structured line was edited by hand", code=REFUSED,
+                          fix=f"wk fsck --repair   (restores it from the journal), then change it with wk")
+        _, rows = self.read_idx(key)
+        row = rows.get(cid)
+        if row and row["rev"] == str(c.rev) and row["sechash"] != c.section_hashes():
+            with self.write([key], op="absorb"):
+                pass
+            g = self.read_group(key)
+            c = g.get(cid)
+        return c, key, g
+
+    # --- writing --------------------------------------------------------------------
+    @contextmanager
+    def write(self, keys, op, repair=False):
+        tx = Tx(self, sorted(set(keys)), op, repair)
+        try:
+            tx.begin()
+            yield tx
+            tx.commit()
+        finally:
+            tx.release()
+
+    def regen_works(self):
+        lock = GroupLock(self.root / "WORKS.md.lock", self.writer, self.session)
+        lock.acquire()
+        try:
+            text = self.render_works()
+            p = self.root / "WORKS.md"
+            if not p.exists() or p.read_text(encoding="utf-8") != text:
+                atomic_write(p, text, durable=False)
+        finally:
+            lock.release()
+
+    def render_works(self):
+        name = self.cfg["project"]["name"]
+        out = [f"# WORKS: live items of {name}",
+               "<!-- Generated by wk from the group files; do not edit. Read it with `wk now` or `wk ls`, "
+               "not whole. -->", ""]
+        for key in self.group_keys():
+            rows = [r for r in self.fresh_rows(key).values() if r["state"] in LIVE_STATES]
+            if not rows:
+                continue
+            out.append(f"## {short_group(key)}")
+            for r in sorted(rows, key=lambda r: (r["rank"], r["id"])):
+                out.append(row_l0(r))
+            out.append("")
+        return "\n".join(out).rstrip("\n") + "\n"
+
+    def autocommit(self, op, cids):
+        g = self.cfg["git"]
+        if not g.get("autocommit"):
+            return True
+        root = str(self.root)
+        if g.get("mode", "own") == "own":
+            add, commit = ["add", "-A"], ["commit", "-q", "--no-verify", "-m"]
+            tail = []
+        else:
+            add, commit, tail = ["add", "-A", "--", root], ["commit", "-q", "--no-verify", "-m"], ["--", root]
+        msg = f"wk: {op} {' '.join(cids)}".strip()
+        for attempt in range(6):
+            a = subprocess.run(["git", *add], cwd=root, capture_output=True, text=True)
+            c = subprocess.run(["git", *commit, msg, *tail], cwd=root, capture_output=True, text=True)
+            if c.returncode == 0 or "nothing to commit" in (c.stdout + c.stderr) or \
+                    "nothing added" in (c.stdout + c.stderr):
+                return True
+            time.sleep(0.05 * (attempt + 1))
+        os.sys.stderr.write(f"warning: store auto-commit failed ({(a.stderr + c.stderr).strip()[:200]}); "
+                            "the next write commits it\n")
+        return False
+
+    def next_rank(self, g):
+        ranks = [c.fields.get("rank", "") for c in g.cards if c.fields.get("rank", "").split(".")[0].isdigit()]
+        top = max((int(r.split(".")[0]) for r in ranks), default=0)
+        return f"{top + 1024:07d}"
+
+    def all_ids(self):
+        return set(self.all_rows())
+
+
+def row_l0(r):
+    c = Card(r["id"], r["title"], {k: r.get(k, "") for k in ("state", "kind", "claim", "lease", "resurface", "closed")})
+    return c.l0()
+
+
+class Tx:
+    """One write transaction over one or more groups."""
+
+    def __init__(self, store, keys, op, repair=False):
+        self.st, self.keys, self.op, self.repair = store, keys, op, repair
+        self.locks, self.groups, self.events, self.changed = {}, {}, [], set()
+        self.txn = ids.ulid()
+        self.t = now()
+        self.damaged = []  # (key, cid) with structured hand edits (repair mode only)
+
+    def _event(self, **kw):
+        ev = {"v": 1, "txn": self.txn, "ts": iso(self.t), "writer": self.st.writer, "session": self.st.session,
+              "agent": self.st.agent}
+        ev.update(kw)
+        return ev
+
+    def add_key(self, key):
+        """Lock one more group after begin (only for groups that sort after the held ones, else retry)."""
+        if key in self.locks:
+            return
+        if self.locks and key < max(self.locks):
+            raise WkError("lock order", code=CONFLICT, fix="retry the command")
+        self._lock_and_load(key)
+
+    def begin(self):
+        for key in self.keys:
+            self._lock_and_load(key)
+
+    def _lock_and_load(self, key):
+        lock = GroupLock(self.st.lock_path(key), self.st.writer, self.st.session)
+        lock.acquire()
+        self.locks[key] = lock
+        if key not in self.keys:
+            self.keys.append(key)
+        g = self.st.read_group(key)
+        self.groups[key] = g
+        if lock.taken_over is not None:
+            held = lock.taken_over
+            self.events.append(self._event(op="lock-takeover", id=None, group=key, held=held))
+            self.changed.add(key)
+            if held.get("txn"):
+                self._roll_forward(key, held)
+        if g.errors and not self.repair:
+            raise WkError(f"{self.st.rel(key)}: {g.errors[0]}", code=REFUSED, fix="wk fsck --repair")
+        self._absorb(key, g)
+
+    def _roll_forward(self, key, held):
+        evs = journal.find_txn(held.get("journal", ""), held["txn"])
+        others = {e.get("group") for e in evs} | {e.get("from") for e in evs if e.get("from")}
+        others.discard(None)
+        if not others <= set(self.locks) and not self.repair:
+            raise WkError(f"an interrupted write ({held['txn']}) spans other groups", code=CONFLICT,
+                          fix="wk fsck --repair")
+        for ev in evs:
+            if ev.get("id") and ev.get("op") != "lock-takeover":
+                self._apply_existing(ev)
+
+    def _apply_existing(self, ev):
+        """Apply a journalled event to the files if they do not have it yet (idempotent)."""
+        cid = ev["id"]
+        cur, curkey = None, None
+        for k, g in self.groups.items():
+            c = g.get(cid)
+            if c:
+                cur, curkey = c, k
+        if cur is not None and cur.rev >= int(ev["fields"]["rev"]):
+            return
+        newc = apply_event(cur, ev, self.st.cfg["budgets"]["log_entries"])
+        self._place(newc, curkey, ev["group"])
+
+    def _place(self, card, from_key, to_key):
+        if to_key not in self.groups:
+            self.groups[to_key] = self.st.read_group(to_key)
+        if from_key and from_key != to_key:
+            g = self.groups[from_key]
+            g.cards = [c for c in g.cards if c.id != card.id]
+            self.changed.add(from_key)
+        g = self.groups[to_key]
+        for n, c in enumerate(g.cards):
+            if c.id == card.id:
+                g.cards[n] = card
+                break
+        else:
+            g.cards.append(card)
+        self.changed.add(to_key)
+
+    def _absorb(self, key, g):
+        _, rows = self.st.read_idx(key)
+        for c in list(g.cards):
+            if c.fields.get("hash") != c.struct_hash():
+                if self.repair:
+                    self.damaged.append((key, c.id))
+                    continue
+                raise WkError(f"{c.id}: a structured line was edited by hand in {self.st.rel(key)}",
+                              code=REFUSED, fix="wk fsck --repair   (restores it from the journal), then use wk")
+            row = rows.get(c.id)
+            if not row or row["rev"] != str(c.rev) or row["sechash"] == c.section_hashes():
+                continue
+            old, new = row["sechash"].split(","), c.section_hashes().split(",")
+            changed = {s: c.sections.get(s, "") for n, s in enumerate(FREE_SECTIONS)
+                       if n >= len(old) or old[n] != new[n]}
+            fields = {k: v for k, v in c.fields.items() if k != "hash"}
+            fields["rev"] = str(c.rev + 1)
+            fields["updated"] = iso(self.t)
+            ev = self._event(op="absorb", id=c.id, group=key, rev=c.rev + 1, title=c.title, fields=fields,
+                             sections=changed, why="hand edit of free text absorbed")
+            self.events.append(ev)
+            self._place(apply_event(c, ev, self.st.cfg["budgets"]["log_entries"]), key, key)
+
+    # --- API used by commands -------------------------------------------------------
+    def card(self, cid):
+        for g in self.groups.values():
+            c = g.get(cid)
+            if c:
+                return c.copy()
+        raise WkError(f"no item {cid}", code=NOT_FOUND, fix=f"wk find {cid}")
+
+    def key_of(self, cid):
+        for k, g in self.groups.items():
+            if g.get(cid):
+                return k
+        return None
+
+    def put(self, card, op=None, log=None, group=None, event=None, new_ulid=None):
+        """Record the change from the loaded card to `card` as one event and apply it."""
+        op = op or self.op
+        cur_key = self.key_of(card.id)
+        orig = self.groups[cur_key].get(card.id) if cur_key else None
+        to_key = group or cur_key
+        if to_key is None:
+            raise WkError("no group for a new card", code=USAGE)
+        if to_key not in self.groups:
+            self.add_key(to_key)
+        fields = {k: v for k, v in card.fields.items() if k != "hash" and v not in (None, "")}
+        rev = (orig.rev if orig else 0) + 1
+        fields["rev"] = str(rev)
+        fields["updated"] = iso(self.t)
+        if orig is None:
+            fields.setdefault("created", iso(self.t))
+        sections = {s: card.sections.get(s, "") for s in FREE_SECTIONS
+                    if orig is None or card.sections.get(s, "") != orig.sections.get(s, "")}
+        if orig is not None and "Log" in sections and card.sections.get("Log") == orig.sections.get("Log"):
+            sections.pop("Log")
+        b = self.st.cfg["budgets"]
+        for s, limit in (("Summary", b["summary_lines"]), ("Resume", b["resume_lines"])):
+            if s in sections and len(sections[s].split("\n")) > limit and op != "absorb":
+                raise WkError(f"{card.id}: {s} would have {len(sections[s].splitlines())} lines (budget {limit})",
+                              code=REFUSED, fix=f"shorten it to {limit} lines; put detail in a linked item or note")
+        ev = self._event(op=op, id=card.id, group=to_key, rev=rev, title=card.title, fields=fields, sections=sections)
+        if orig is None or card.when != orig.when:
+            ev["when"] = card.when
+        if cur_key and cur_key != to_key:
+            ev["from"] = cur_key
+        if new_ulid:
+            ev["ulid"] = new_ulid
+        msg = f"{short_ts(self.t)} {op} ({self.st.agent})" + (f": {clean(log)}" if log else "")
+        ev["log"] = "- " + msg
+        if event:
+            ev.update(event)
+        self.events.append(ev)
+        newc = apply_event(orig, ev, b["log_entries"])
+        self._place(newc, cur_key, to_key)
+        return newc
+
+    def commit(self):
+        if not self.events and not self.changed:
+            return
+        jpath = journal.journal_path(self.st.root, self.st.writer, self.t)
+        for lock in self.locks.values():
+            lock.mark(txn=self.txn, journal=str(jpath))
+        if self.events:
+            journal.append(jpath, self.events)
+        crash_point("after-journal")
+        texts = {}
+        for key in sorted(self.changed):
+            g = self.groups[key]
+            text = g.render() if g.cards else ""
+            texts[key] = text
+            if text:
+                atomic_write(self.st.group_path(key), text)
+            else:
+                for p in (self.st.group_path(key), self.st.idx_path(key)):
+                    if p.exists():
+                        p.unlink()
+        crash_point("after-group")
+        for key, text in texts.items():
+            if text:
+                self.st.write_idx(key, self.groups[key], text)
+        crash_point("after-idx")
+        self.st.regen_works()
+        self.committed = True
+
+    def release(self):
+        for lock in self.locks.values():
+            lock.release()
+        self.locks = {}
+        if getattr(self, "committed", False):
+            self.st.autocommit(self.op, sorted({e["id"] for e in self.events if e.get("id")})[:8])

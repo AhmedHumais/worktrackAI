@@ -1,0 +1,708 @@
+"""The `wk` command line. Every command takes --json, exits with a fixed code (see util.py) and, on an
+error, prints the exact command that fixes it."""
+import argparse
+import datetime as dt
+import hashlib
+import json
+import os
+import re
+import sys
+
+from . import __version__, checks, gitinfo, ids, journal
+from .card import CLOSED_STATES, LIVE_STATES, SEP, Card, clean
+from .store import Store, row_l0, short_group
+from .util import (CONFLICT, INTERNAL, NOT_FOUND, OK, PROBLEMS, REFUSED, USAGE, WkError, iso, now, one_line,
+                   parse_duration, parse_ts, tokens)
+
+PROOF_TYPES = "commit:<sha> | trailer:<ref> | test:<result-file> | bench:<id> | unverified:<text>"
+TRIGGER_HELP = "date:YYYY-MM-DD | after:<id> | event:<text>"
+
+
+# --- helpers ----------------------------------------------------------------------------
+def card_write(st, cid, op, fn):
+    """Run fn(tx, card) inside a transaction on the card's group (retrying if the card moved)."""
+    for _ in range(3):
+        key = st.group_of(cid)
+        with st.write([key], op) as tx:
+            if tx.key_of(cid) is None:
+                continue
+            return fn(tx, tx.card(cid))
+    raise WkError(f"{cid} keeps moving between groups", code=CONFLICT, fix=f"wk show {cid}; then retry")
+
+
+def check_rev(card, if_rev):
+    if if_rev is not None and card.rev != if_rev:
+        raise WkError(f"{card.id} changed since you read it (rev {if_rev} -> {card.rev})", code=CONFLICT,
+                      fix=f"wk show {card.id} -l 2   (read rev {card.rev}, merge your change, retry with --if-rev {card.rev})")
+
+
+def me(st):
+    return f"{st.agent}@{st.writer}"
+
+
+def parse_proof(st, cid, spec):
+    typ, _, val = spec.partition(":")
+    val = val.strip()
+    fix = f"wk close {cid} --reason done --proof {PROOF_TYPES}"
+    if not val:
+        raise WkError(f"proof '{spec}' has no value", code=REFUSED, fix=fix)
+    if typ == "commit":
+        full = gitinfo.resolve_commit(st.cwd, val)
+        if not full:
+            raise WkError(f"commit {val} not found in the code repository", code=REFUSED, fix=fix)
+        return f"commit:{full}"
+    if typ == "trailer":
+        found = gitinfo.trailers(st.cwd, val)
+        if found is None:
+            raise WkError(f"ref {val} not found in the code repository", code=REFUSED, fix=fix)
+        for c in found:
+            if cid in c["ids"]:
+                return f"commit:{c['commit']} via trailer"
+        raise WkError(f"no commit on {val} carries the trailer 'Work: {cid}'", code=REFUSED,
+                      fix=f"add the line 'Work: {cid}' to the commit message, or: wk close {cid} --reason done --proof commit:<sha>")
+    if typ == "test":
+        try:
+            with open(val, "rb") as f:
+                h = hashlib.sha256(f.read()).hexdigest()[:16]
+        except OSError:
+            raise WkError(f"test result file {val} not readable", code=REFUSED, fix=fix)
+        return f"test:sha256:{h}@{os.path.basename(val)}"
+    if typ == "bench":
+        return f"bench:{val}"
+    if typ == "unverified":
+        return f"unverified:{one_line(val, 200)}"
+    raise WkError(f"unknown proof type '{typ}'", code=REFUSED, fix=fix)
+
+
+def parse_trigger(st, cid, spec):
+    typ, _, val = spec.partition(":")
+    val = val.strip()
+    fix = f"wk park {cid} --until {TRIGGER_HELP}"
+    if typ == "date":
+        try:
+            dt.date.fromisoformat(val)
+        except ValueError:
+            raise WkError(f"bad date '{val}'", code=REFUSED, fix=fix)
+    elif typ == "after":
+        st.group_of(val)
+    elif typ != "event" or not val:
+        raise WkError(f"bad resurface trigger '{spec}'", code=REFUSED, fix=fix)
+    return f"{typ}:{one_line(val, 120)}"
+
+
+def trigger_due(rows, trig, t):
+    typ, _, val = trig.partition(":")
+    if typ == "date":
+        try:
+            return dt.date.fromisoformat(val) <= t.date()
+        except ValueError:
+            return False
+    if typ == "after":
+        r = rows.get(val)
+        return bool(r and r["state"] in CLOSED_STATES)
+    return False
+
+
+def emit(args, data, text):
+    if args.json:
+        print(json.dumps({"ok": True, **data}, ensure_ascii=False))
+    elif text is not None:
+        print(text.rstrip("\n"))
+
+
+# --- commands ---------------------------------------------------------------------------
+def cmd_init(args):
+    cwd = os.getcwd()
+    base = gitinfo.toplevel(cwd) or cwd
+    prefix = args.prefix or (re.sub(r"[^a-z]", "", os.path.basename(base).lower())[:2] or "wk")
+    st = Store.init(cwd, prefix, args.name or os.path.basename(base), "embedded" if args.embedded else "own")
+    emit(args, {"root": str(st.root), "prefix": prefix},
+         f"initialised {st.root} (prefix {prefix}, mode {'embedded' if args.embedded else 'own'})")
+
+
+def cmd_new(args):
+    st = Store.discover()
+    kind = args.kind
+    kinds = st.cfg["kinds"]
+    if kind not in kinds["items"] + kinds["registers"]:
+        raise WkError(f"unknown kind '{kind}'", code=USAGE,
+                      fix=f"use one of: {', '.join(kinds['items'] + kinds['registers'])}")
+    if args.group:
+        key = st.norm_group(args.group)
+    elif kind in kinds["registers"]:
+        key = st.register_key(kind, args.area)
+    else:
+        key = st.norm_group(args.area + "/" + st.cfg["project"]["default_group"] if args.area
+                            else st.cfg["project"]["default_group"])
+    if args.parent:
+        st.group_of(args.parent)
+    existing = st.all_ids()
+    with st.write([key], "new") as tx:
+        u, cid = ids.new_ulid_and_id(st.prefix, existing | {c.id for g in tx.groups.values() for c in g.cards},
+                                     st.cfg["project"]["id_min_len"])
+        card = Card(cid, clean(args.title))
+        card.fields.update({"state": "open", "kind": kind, "class": args.cls or "",
+                            "rank": st.next_rank(tx.groups[key]), "parent": args.parent or ""})
+        card.sections["Summary"] = (args.summary or "").strip()
+        card.sections["Links"] = "\n".join(f"- {clean(x)}" for x in args.link or [])
+        card.when = [[False, clean(w), ""] for w in args.when or []]
+        tx.put(card, op="new", group=key, new_ulid=u)
+    s, e = tx.groups[key].ranges[cid]
+    emit(args, {"id": cid, "group": short_group(key), "file": st.rel(key), "range": [s, e]},
+         f"{cid}  {st.rel(key)}:{s}-{e}")
+
+
+def cmd_show(args):
+    st = Store.discover()
+    c, key, g = st.load_card(args.id)
+    s, e = g.ranges[c.id]
+    text = c.l0() if args.level == 0 else c.l1() if args.level == 1 else c.render()
+    emit(args, {"id": c.id, "level": args.level, "file": st.rel(key), "range": [s, e], "rev": c.rev,
+                "state": c.state, "group": short_group(key), "text": text, "tokens": tokens(text)},
+         f"# {st.rel(key)}:{s}-{e} · rev {c.rev}\n{text}")
+
+
+def cmd_resume(args):
+    st = Store.discover()
+    if args.set is not None or args.append is not None:
+        def fn(tx, card):
+            check_rev(card, args.if_rev)
+            if args.set is not None:
+                card.sections["Resume"] = args.set.strip()
+            else:
+                cur = card.sections.get("Resume", "")
+                card.sections["Resume"] = (cur + "\n" if cur else "") + args.append.strip()
+            card.fields["resumed"] = iso(tx.t)
+            return tx.put(card, op="resume", log="resume updated")
+        c = card_write(st, args.id, "resume", fn)
+        emit(args, {"id": c.id, "rev": c.rev}, f"{c.id}: Resume updated (rev {c.rev})")
+        return
+    c, key, g = st.load_card(args.id)
+    rows = st.all_rows()
+    anc, seen, p = [], set(), c.fields.get("parent")
+    while p and p not in seen and len(anc) < 6:
+        seen.add(p)
+        r = rows.get(p)
+        if not r:
+            anc.append(f"- {p} (not found)")
+            break
+        anc.append(row_l0(r))
+        p = r.get("parent")
+    evs = [e for e in journal.events(st.root, months=2) if e.get("id") == c.id]
+    evs.sort(key=lambda e: (e.get("ts", ""), int(e.get("fields", {}).get("rev", 0))))
+    evlines = [f"- {e.get('ts', '')[:16]} {e.get('op')} {e.get('agent', '')}"
+               + (f": {one_line(e['log'].split(': ', 1)[1], 100)}" if ": " in e.get("log", "") else "")
+               + (f" ({one_line(e['why'], 80)})" if e.get("why") else "") for e in evs[-5:]]
+    gs = gitinfo.state(st.cwd)
+    gl = []
+    if gs.get("repo"):
+        gl.append(f"branch: {gs.get('branch') or '(detached)'} · head: {gs.get('head')} · dirty: {gs['dirty_count']}"
+                  + (f" · ahead {gs['ahead']} / behind {gs['behind']}" if "ahead" in gs else ""))
+        if gs["dirty"]:
+            gl.append("dirty files: " + ", ".join(gs["dirty"]))
+        b = c.fields.get("branch")
+        if b:
+            gl.append(f"card branch: {b} ({'exists' if gitinfo.ref_exists(st.cwd, b) else 'MISSING'})")
+    else:
+        gl.append("not in a git work tree")
+    s, e = g.ranges[c.id]
+    card = c.render()
+    text = (f"# {st.rel(key)}:{s}-{e} · rev {c.rev}\n{card}"
+            + ("## Ancestors\n" + "\n".join(anc) + "\n" if anc else "")
+            + ("## Recent events\n" + "\n".join(evlines) + "\n" if evlines else "")
+            + "## Git\n" + "\n".join(gl) + "\n")
+    emit(args, {"id": c.id, "rev": c.rev, "text": text, "card": card, "ancestors": anc, "events": evlines,
+                "git": gs, "tokens": tokens(text)}, text)
+
+
+def _filter_rows(st, args):
+    rows = st.all_rows()
+    out = []
+    mine = me(st)
+    for cid, r in rows.items():
+        if args.state and r["state"] != args.state:
+            continue
+        if not args.state and not args.all and r["state"] not in LIVE_STATES:
+            continue
+        if args.group and r["group"] != st.norm_group(args.group):
+            continue
+        if args.kind and r["kind"] != args.kind:
+            continue
+        if args.mine and r["claim"] != mine:
+            continue
+        out.append(r)
+    out.sort(key=lambda r: (r["group"], r["rank"], r["id"]))
+    return out
+
+
+def _item(r):
+    return {"id": r["id"], "state": r["state"], "kind": r["kind"], "title": r["title"],
+            "group": short_group(r["group"]), "claim": r["claim"], "rank": r["rank"], "parent": r["parent"]}
+
+
+def cmd_ls(args):
+    st = Store.discover()
+    rows = _filter_rows(st, args)
+    emit(args, {"items": [_item(r) for r in rows]},
+         "\n".join(f"{row_l0(r)}{SEP}{short_group(r['group'])}" for r in rows) or "(nothing)")
+
+
+def cmd_now(args):
+    st = Store.discover()
+    t = now()
+    rows = st.all_rows()
+    live = {k: r for k, r in rows.items() if r["state"] in LIVE_STATES}
+    stale = checks.stale(st, rows, t)
+    stale_ids = {p["id"] for p in stale}
+    claimed = [r for r in live.values() if r["claim"] and r["id"] not in stale_ids]
+    review = [r for r in live.values() if r["state"] in ("review", "pending-merge") and not r["claim"]]
+    due = [r for r in live.values() if r["state"] in ("parked", "blocked") and r["resurface"]
+           and trigger_due(rows, r["resurface"], t)]
+    opn = sorted((r for r in live.values() if r["state"] == "open"), key=lambda r: (r["group"], r["rank"]))
+    works_lines = len((st.root / "WORKS.md").read_text(encoding="utf-8").split("\n"))
+    warnings = []
+    if works_lines > st.cfg["budgets"]["works_lines"]:
+        warnings.append(f"WORKS.md has {works_lines} lines (budget {st.cfg['budgets']['works_lines']}): "
+                        "finish or park work before starting more")
+        parked = sorted((r for r in live.values() if r["state"] == "parked"), key=lambda r: r["updated"])
+        due = due + [r for r in parked if r not in due][:5]
+    counts = {s: sum(1 for r in live.values() if r["state"] == s) for s in LIVE_STATES}
+    counts["live"] = len(live)
+    counts["works_lines"] = works_lines
+    out = [f"# NOW · {st.cfg['project']['name']} · {iso(t)}"] + [f"! {w}" for w in warnings]
+
+    def block(title, items, extra=None):
+        if items:
+            out.append(f"## {title}")
+            for r in items[:10]:
+                out.append(row_l0(r) + (extra(r) if extra else ""))
+    if stale:
+        out.append("## Stale (fix first)")
+        for p in stale[:10]:
+            out.append(f"- {p['id']}: {p['msg']}\n    fix: {p['fix']}")
+    block("Claimed", claimed)
+    block("Review / pending merge", review)
+    block("Resurfacing", due)
+    block("Open (top 10 by rank)", opn)
+    out.append(" · ".join(f"{k} {v}" for k, v in counts.items() if v))
+    emit(args, {"stale": stale, "claimed": [_item(r) for r in claimed], "review": [_item(r) for r in review],
+                "due": [_item(r) for r in due], "open": [_item(r) for r in opn[:10]], "warnings": warnings,
+                "counts": counts}, "\n".join(out[:60]))
+
+
+def cmd_claim(args):
+    st = Store.discover()
+    agent = clean(args.as_ or st.agent)
+    who = f"{agent}@{st.writer}"
+    lease = parse_duration(args.lease) if args.lease else dt.timedelta(hours=st.cfg["claims"]["lease_hours"])
+    out = {}
+
+    def fn(tx, card):
+        if not card.live:
+            raise WkError(f"{card.id} is closed ({card.state})", code=REFUSED,
+                          fix=f"wk new \"<follow-up>\" --link {card.id}")
+        f = card.fields
+        cur = f.get("claim")
+        log = "claimed"
+        if cur and cur != who:
+            try:
+                expired = parse_ts(f.get("lease", "")) <= tx.t
+            except ValueError:
+                expired = True
+            if not args.takeover:
+                if expired:
+                    raise WkError(f"{card.id}: the lease of {cur} ended at {f.get('lease')}", code=CONFLICT,
+                                  fix=f"wk claim {card.id} --takeover --why \"<reason>\"")
+                raise WkError(f"{card.id} is claimed by {cur} (lease until {f.get('lease')})", code=CONFLICT,
+                              fix=f"wait for the lease to end or ask {cur}; then: wk claim {card.id} --takeover --why \"<reason>\"")
+            if not expired and not args.force:
+                raise WkError(f"{card.id}: the lease of {cur} runs until {f.get('lease')}", code=CONFLICT,
+                              fix=f"wk claim {card.id} --takeover --force --why \"<reason>\"   (only if {cur} is gone)")
+            if not args.why:
+                raise WkError("a takeover needs a reason", code=REFUSED,
+                              fix=f"wk claim {card.id} --takeover --why \"<reason>\"")
+            a, _, w = cur.partition("@")
+            out["displaced"] = {"agent": a, "writer": w, "since": f.get("since"), "lease": f.get("lease")}
+            log = f"takeover from {cur}: {args.why}"
+        f["claim"] = who
+        if cur != who:
+            f["since"] = iso(tx.t)
+        f["lease"] = iso(tx.t + lease)
+        b = gitinfo.branch(st.cwd)
+        if b and gitinfo.ref_exists(st.cwd, b):  # an unborn branch (no commit yet) is not recorded
+            f["branch"] = b
+        if card.state in ("open", "parked", "blocked", "review"):
+            f["state"] = "active"
+        f.pop("resurface", None)
+        return tx.put(card, op="takeover" if out.get("displaced") else "claim", log=log,
+                      event={"why": args.why} if args.why else None)
+    c = card_write(st, args.id, "claim", fn)
+    data = {"id": c.id, "claim": c.fields["claim"], "lease": c.fields["lease"], "rev": c.rev,
+            "resume": c.sections.get("Resume", ""), **out}
+    text = f"{c.id} claimed by {c.fields['claim']} until {c.fields['lease']}"
+    if out.get("displaced"):
+        text += f" (took over from {out['displaced']['agent']})"
+    if data["resume"]:
+        text += "\nResume:\n" + data["resume"]
+    emit(args, data, text)
+
+
+def cmd_park(args):
+    st = Store.discover()
+
+    def fn(tx, card):
+        check_rev(card, args.if_rev)
+        if not card.live:
+            raise WkError(f"{card.id} is closed ({card.state})", code=REFUSED, fix=f"wk show {card.id}")
+        f = card.fields
+        fix = f"wk park {card.id} --resume \"<where it stopped; the next step>\" --until {TRIGGER_HELP}"
+        if args.resume:
+            card.sections["Resume"] = args.resume.strip()
+            f["resumed"] = iso(tx.t)
+        else:
+            fresh = card.sections.get("Resume", "").strip() and (
+                not f.get("since") or (f.get("resumed") or "") >= f.get("since"))
+            if not fresh:
+                raise WkError(f"{card.id}: parking needs a Resume written since the claim", code=REFUSED, fix=fix)
+        if not args.until:
+            raise WkError(f"{card.id}: parking needs a resurface trigger", code=REFUSED, fix=fix)
+        f["resurface"] = parse_trigger(st, card.id, args.until)
+        f["state"] = "blocked" if args.blocked else "parked"
+        for k in ("claim", "since", "lease"):
+            f.pop(k, None)
+        return tx.put(card, op="park", log=f"{f['state']} until {f['resurface']}" + (f"; {args.why}" if args.why else ""))
+    c = card_write(st, args.id, "park", fn)
+    emit(args, {"id": c.id, "state": c.state, "resurface": c.fields["resurface"], "rev": c.rev},
+         f"{c.id} {c.state} until {c.fields['resurface']}")
+
+
+def cmd_close(args):
+    st = Store.discover()
+    st.group_of(args.id)  # an unknown id is "not found" before any other check
+    if args.reason not in CLOSED_STATES:
+        raise WkError(f"unknown close reason '{args.reason}'", code=REFUSED,
+                      fix=f"wk close {args.id} --reason {'|'.join(CLOSED_STATES)}")
+    proofs = [parse_proof(st, args.id, p) for p in args.proof or []]
+    if args.reason == "done" and not proofs:
+        raise WkError(f"{args.id}: closing as done needs a proof", code=REFUSED,
+                      fix=f"wk close {args.id} --reason done --proof {PROOF_TYPES}")
+    if args.reason in ("duplicate", "superseded"):
+        if not args.by:
+            raise WkError(f"--reason {args.reason} needs --by <id>", code=REFUSED,
+                          fix=f"wk close {args.id} --reason {args.reason} --by <id>")
+        st.group_of(args.by)
+    if args.reason == "dropped" and not args.why:
+        raise WkError("--reason dropped needs --why", code=REFUSED, fix=f"wk close {args.id} --reason dropped --why \"<why>\"")
+
+    def fn(tx, card):
+        check_rev(card, args.if_rev)
+        if not card.live:
+            raise WkError(f"{card.id} is already closed ({card.state})", code=REFUSED, fix=f"wk show {card.id}")
+        open_when = [n + 1 for n, w in enumerate(card.when) if not w[0]]
+        if args.reason == "done" and open_when:
+            raise WkError(f"{card.id}: close-when criteria {open_when} have no proof", code=REFUSED,
+                          fix=f"wk prove {card.id} {open_when[0]} <{PROOF_TYPES}>")
+        f = card.fields
+        f["state"] = args.reason
+        f["closed"] = iso(tx.t)
+        if proofs:
+            f["proof"] = "; ".join(proofs)
+        if args.by:
+            f["by"] = args.by
+        if args.learned:
+            f["learned"] = one_line(args.learned, 200)
+        for k in ("claim", "since", "lease", "resurface"):
+            f.pop(k, None)
+        return tx.put(card, op="close", log=f"{args.reason}" + (f": {args.why}" if args.why else ""),
+                      event={"why": args.why} if args.why else None)
+    c = card_write(st, args.id, "close", fn)
+    emit(args, {"id": c.id, "state": c.state, "proof": c.fields.get("proof", ""), "rev": c.rev},
+         f"{c.id} closed: {c.state}" + (f" · proof {c.fields['proof']}" if c.fields.get("proof") else ""))
+
+
+def cmd_prove(args):
+    st = Store.discover()
+    proof = parse_proof(st, args.id, args.proof)
+
+    def fn(tx, card):
+        if not 1 <= args.n <= len(card.when):
+            raise WkError(f"{card.id} has {len(card.when)} close-when criteria", code=USAGE,
+                          fix=f"wk show {card.id} -l 2")
+        card.when[args.n - 1] = [True, card.when[args.n - 1][1], proof]
+        return tx.put(card, op="prove", log=f"criterion {args.n} proven by {proof}")
+    c = card_write(st, args.id, "prove", fn)
+    emit(args, {"id": c.id, "n": args.n, "proof": proof, "rev": c.rev}, f"{c.id}: criterion {args.n} proven ({proof})")
+
+
+def cmd_note(args):
+    st = Store.discover()
+    if not (args.text or args.when or args.link):
+        raise WkError("nothing to note", code=USAGE, fix=f"wk note {args.id} \"<text>\"")
+
+    def fn(tx, card):
+        check_rev(card, args.if_rev)
+        for w in args.when or []:
+            card.when.append([False, clean(w), ""])
+        if args.link:
+            cur = card.sections.get("Links", "")
+            card.sections["Links"] = (cur + "\n" if cur else "") + "\n".join(f"- {clean(x)}" for x in args.link)
+        return tx.put(card, op="note", log=args.text or ("criterion added" if args.when else "link added"))
+    c = card_write(st, args.id, "note", fn)
+    emit(args, {"id": c.id, "rev": c.rev}, f"{c.id}: noted (rev {c.rev})")
+
+
+def _move(st, cids, dst, op):
+    dkey = st.norm_group(dst)
+    moved = []
+    for cid in cids:
+        for _ in range(3):
+            src = st.group_of(cid)
+            if src == dkey:
+                break
+            with st.write([src, dkey], op) as tx:
+                if tx.key_of(cid) != src:
+                    continue
+                card = tx.card(cid)
+                card.fields["rank"] = st.next_rank(tx.groups[dkey])
+                tx.put(card, op=op, group=dkey, log=f"moved from {short_group(src)} to {short_group(dkey)}")
+                moved.append(cid)
+                break
+    return dkey, moved
+
+
+def cmd_mv(args):
+    st = Store.discover()
+    dkey, moved = _move(st, [args.id], args.group, "mv")
+    emit(args, {"id": args.id, "group": short_group(dkey), "moved": moved}, f"{args.id} -> {short_group(dkey)}")
+
+
+def cmd_split(args):
+    st = Store.discover()
+    skey = st.norm_group(args.src)
+    g = st.read_group(skey)
+    if args.ids:
+        cids = args.ids
+        missing = [c for c in cids if not g.get(c)]
+        if missing:
+            raise WkError(f"not in {short_group(skey)}: {', '.join(missing)}", code=NOT_FOUND, fix=f"wk ls --group {args.src}")
+    else:
+        children = {c.fields.get("parent"): [] for c in g.cards}
+        for c in g.cards:
+            children.setdefault(c.fields.get("parent"), []).append(c.id)
+        cids, todo = [], [args.parent]
+        while todo:
+            for k in children.get(todo.pop(), []):
+                if k not in cids:
+                    cids.append(k)
+                    todo.append(k)
+        if not cids:
+            raise WkError(f"no children of {args.parent} in {short_group(skey)}", code=NOT_FOUND,
+                          fix=f"wk ls --group {args.src}")
+    dkey, moved = _move(st, cids, args.dst, "split")
+    emit(args, {"group": short_group(dkey), "moved": moved}, f"moved {len(moved)} card(s) to {short_group(dkey)}")
+
+
+def cmd_find(args):
+    st = Store.discover()
+    q = args.text
+    rx = re.compile(q if args.regex else re.escape(q), re.I)
+    hits, seen = [], set()
+    for key in st.group_keys():
+        try:
+            text = st.group_path(key).read_text(encoding="utf-8")
+        except FileNotFoundError:
+            continue
+        if not rx.search(text):
+            continue
+        g = st.read_group(key)
+        lines = text.split("\n")
+        for c in g.cards:
+            if c.id in seen or (args.live and not c.live):
+                continue
+            s, e = g.ranges[c.id]
+            for n in range(s - 1, e):
+                if rx.search(lines[n]):
+                    seen.add(c.id)
+                    hits.append({"id": c.id, "state": c.state, "title": c.title, "group": short_group(key),
+                                 "file": st.rel(key), "range": [s, e], "line": n + 1,
+                                 "match": one_line(lines[n], 160), "l0": c.l0()})
+                    break
+    hits.sort(key=lambda h: (h["id"] != q, h["title"].lower().find(q.lower()) < 0))
+    hits = hits[: args.limit]
+    emit(args, {"hits": hits},
+         "\n".join(f"{h['l0']}\n    {h['file']}:{h['range'][0]}-{h['range'][1]} · {h['match']}" for h in hits)
+         or "(no match)")
+
+
+def cmd_check(args):
+    st = Store.discover()
+    problems = checks.check(st, now(), args.hours)
+    emit(args, {"problems": problems},
+         "\n".join(f"{p['code']}: {p['msg']}\n  fix: {p['fix']}" for p in problems) or "check: ok")
+    if args.json:
+        pass
+    return PROBLEMS if problems else OK
+
+
+def cmd_fsck(args):
+    st = Store.discover()
+    problems, repaired = checks.fsck(st, repair=args.repair)
+    text = "\n".join([f"repaired: {r}" for r in repaired] +
+                     [f"{p['code']}: {p['msg']}\n  fix: {p['fix']}" for p in problems]) or "fsck: ok"
+    emit(args, {"problems": problems, "repaired": repaired}, text)
+    return PROBLEMS if problems else OK
+
+
+def cmd_trailers(args):
+    st = Store.discover()
+    found = gitinfo.trailers(st.cwd, args.ref, max_count=args.max)
+    if found is None:
+        raise WkError(f"ref {args.ref} not found", code=NOT_FOUND, fix="git branch -a")
+    flat = [{"id": i, "commit": c["commit"], "subject": c["subject"]} for c in found for i in c["ids"]]
+    emit(args, {"commits": flat}, "\n".join(f"{x['id']}  {x['commit'][:12]}  {x['subject']}" for x in flat) or "(none)")
+
+
+# --- parser -------------------------------------------------------------------------------
+def build_parser():
+    p = argparse.ArgumentParser(prog="wk", description="Plain-text work tracking for parallel agent sessions.")
+    p.add_argument("--version", action="version", version=f"wk {__version__}")
+    sub = p.add_subparsers(dest="cmd", required=True, metavar="<command>")
+
+    def add(name, fn, help_):
+        sp = sub.add_parser(name, help=help_, description=help_)
+        sp.set_defaults(fn=fn)
+        return sp
+
+    sp = add("init", cmd_init, "create a .works store here")
+    sp.add_argument("--prefix")
+    sp.add_argument("--name")
+    sp.add_argument("--embedded", action="store_true", help="track the store in the code repository")
+
+    sp = add("new", cmd_new, "create an item")
+    sp.add_argument("title")
+    sp.add_argument("--group", "-g")
+    sp.add_argument("--kind", "-k", default="work")
+    sp.add_argument("--area", "-a")
+    sp.add_argument("--parent", "-p")
+    sp.add_argument("--summary", "-s")
+    sp.add_argument("--when", "-w", action="append", help="a close-when criterion (repeatable)")
+    sp.add_argument("--link", action="append")
+    sp.add_argument("--class", dest="cls")
+
+    sp = add("show", cmd_show, "show a card at a reading tier: -l 0 line, 1 head, 2 full card")
+    sp.add_argument("id")
+    sp.add_argument("-l", "--level", type=int, choices=[0, 1, 2], default=1)
+
+    sp = add("resume", cmd_resume, "the resume read (card, ancestors, events, git state), or --set/--append")
+    sp.add_argument("id")
+    g = sp.add_mutually_exclusive_group()
+    g.add_argument("--set")
+    g.add_argument("--append")
+    sp.add_argument("--if-rev", type=int)
+
+    for name, fn, help_ in (("ls", cmd_ls, "list items (live by default)"),):
+        sp = add(name, fn, help_)
+        sp.add_argument("--mine", action="store_true")
+        sp.add_argument("--group", "-g")
+        sp.add_argument("--state")
+        sp.add_argument("--kind", "-k")
+        sp.add_argument("--all", action="store_true", help="include closed items")
+
+    add("now", cmd_now, "what needs attention: stale work first, then claims, review, resurfacing, open")
+
+    sp = add("claim", cmd_claim, "claim an item (one claim wins; takeover needs --takeover --why)")
+    sp.add_argument("id")
+    sp.add_argument("--as", dest="as_")
+    sp.add_argument("--lease")
+    sp.add_argument("--takeover", action="store_true")
+    sp.add_argument("--force", action="store_true")
+    sp.add_argument("--why")
+
+    sp = add("park", cmd_park, "park (or block) an item: needs a Resume and a resurface trigger")
+    sp.add_argument("id")
+    sp.add_argument("--resume")
+    sp.add_argument("--until", help=TRIGGER_HELP)
+    sp.add_argument("--blocked", action="store_true")
+    sp.add_argument("--why")
+    sp.add_argument("--if-rev", type=int)
+
+    sp = add("close", cmd_close, "close an item: done (with proof), dropped, superseded or duplicate")
+    sp.add_argument("id")
+    sp.add_argument("--reason", "-r", required=True)
+    sp.add_argument("--proof", action="append", help=PROOF_TYPES)
+    sp.add_argument("--by")
+    sp.add_argument("--why")
+    sp.add_argument("--learned")
+    sp.add_argument("--if-rev", type=int)
+
+    sp = add("prove", cmd_prove, "mark close-when criterion N as proven")
+    sp.add_argument("id")
+    sp.add_argument("n", type=int)
+    sp.add_argument("proof", help=PROOF_TYPES)
+
+    sp = add("note", cmd_note, "append a log note (or --when criterion, --link)")
+    sp.add_argument("id")
+    sp.add_argument("text", nargs="?")
+    sp.add_argument("--when", "-w", action="append")
+    sp.add_argument("--link", action="append")
+    sp.add_argument("--if-rev", type=int)
+
+    sp = add("mv", cmd_mv, "move an item to another group (its id never changes)")
+    sp.add_argument("id")
+    sp.add_argument("group")
+
+    sp = add("split", cmd_split, "move cards from one group to a new one, by parent or by ids")
+    sp.add_argument("src")
+    sp.add_argument("dst")
+    g = sp.add_mutually_exclusive_group(required=True)
+    g.add_argument("--parent")
+    g.add_argument("--ids", nargs="+")
+
+    sp = add("find", cmd_find, "search cards (ids, titles, text); prints L0 lines with file:range")
+    sp.add_argument("text")
+    sp.add_argument("--live", action="store_true")
+    sp.add_argument("--regex", action="store_true")
+    sp.add_argument("--limit", type=int, default=50)
+
+    sp = add("check", cmd_check, "lint: budgets, hand edits, stale work (exit 6 on problems)")
+    sp.add_argument("--hours", type=float, help="stale claim threshold (default from config)")
+
+    sp = add("fsck", cmd_fsck, "verify the store; --repair finishes interrupted writes and rebuilds from the journal")
+    sp.add_argument("--repair", action="store_true")
+
+    sp = add("trailers", cmd_trailers, "list commits carrying 'Work: <id>' trailers")
+    sp.add_argument("ref", nargs="?", default="HEAD")
+    sp.add_argument("--max", type=int, default=5000)
+    return p
+
+
+def main(argv=None):
+    argv = list(sys.argv[1:] if argv is None else argv)
+    as_json = "--json" in argv
+    argv = [a for a in argv if a != "--json"]
+    parser = build_parser()
+    try:
+        args = parser.parse_args(argv)
+    except SystemExit as e:
+        return USAGE if e.code not in (0, None) else OK
+    args.json = as_json
+    try:
+        rc = args.fn(args)
+        return rc if isinstance(rc, int) else OK
+    except WkError as e:
+        if as_json:
+            print(json.dumps({"ok": False, "code": e.code, "error": e.msg, "fix": e.fix, **e.data}))
+        else:
+            sys.stderr.write(f"error: {e.msg}\n" + (f"  fix: {e.fix}\n" if e.fix else ""))
+        return e.code
+    except KeyboardInterrupt:
+        return 130
+    except Exception as e:  # loud: an internal error is never silent
+        if as_json:
+            print(json.dumps({"ok": False, "code": INTERNAL, "error": f"{type(e).__name__}: {e}",
+                              "fix": "report this with the command that failed"}))
+        else:
+            sys.stderr.write(f"internal error: {type(e).__name__}: {e}\n")
+        if os.environ.get("WK_DEBUG"):
+            raise
+        return INTERNAL

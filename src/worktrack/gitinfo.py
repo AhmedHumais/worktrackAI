@@ -1,0 +1,77 @@
+"""Read-only questions to the code repository (the git work tree wk runs in): branch, dirty files,
+ahead/behind, commit lookup, and `Work: <id>` trailers. All of them fail soft outside a repository."""
+import subprocess
+
+
+def _git(cwd, *args, check=False):
+    try:
+        p = subprocess.run(["git", *args], cwd=cwd, capture_output=True, text=True)
+    except FileNotFoundError:
+        return None
+    if p.returncode != 0:
+        return None
+    return p.stdout
+
+
+def toplevel(cwd):
+    out = _git(cwd, "rev-parse", "--show-toplevel")
+    return out.strip() if out else None
+
+
+def common_dir(cwd):
+    out = _git(cwd, "rev-parse", "--path-format=absolute", "--git-common-dir")
+    return out.strip() if out else None
+
+
+def branch(cwd):
+    out = _git(cwd, "symbolic-ref", "-q", "--short", "HEAD")
+    return out.strip() if out else None
+
+
+def ref_exists(cwd, ref):
+    return _git(cwd, "rev-parse", "-q", "--verify", f"{ref}^{{commit}}") is not None
+
+
+def resolve_commit(cwd, rev):
+    out = _git(cwd, "rev-parse", "-q", "--verify", f"{rev}^{{commit}}")
+    return out.strip() if out else None
+
+
+def commit_time(cwd, ref):
+    out = _git(cwd, "log", "-1", "--format=%ct", ref)
+    return int(out.strip()) if out and out.strip() else None
+
+
+def state(cwd):
+    """Branch, dirty files and ahead/behind against the upstream, for `wk resume`."""
+    if not toplevel(cwd):
+        return {"repo": False}
+    st = {"repo": True, "branch": branch(cwd), "head": (resolve_commit(cwd, "HEAD") or "")[:12]}
+    porcelain = _git(cwd, "status", "--porcelain") or ""
+    dirty = [ln[3:] for ln in porcelain.splitlines() if ln.strip()]
+    st["dirty"] = dirty[:10]
+    st["dirty_count"] = len(dirty)
+    ab = _git(cwd, "rev-list", "--left-right", "--count", "@{upstream}...HEAD")
+    if ab:
+        behind, ahead = ab.split()
+        st["ahead"], st["behind"] = int(ahead), int(behind)
+    return st
+
+
+def trailers(cwd, ref="HEAD", key="Work", max_count=5000):
+    """Commits reachable from `ref` that carry `<key>: <id>` trailers: [{"commit", "ids", "subject"}].
+    Squash merges and cherry-picks keep the message, so the trailer survives them."""
+    fmt = f"%H%x1f%s%x1f%(trailers:key={key},valueonly,separator=%x2c)%x1e"
+    out = _git(cwd, "log", f"--max-count={max_count}", f"--format={fmt}", ref)
+    if out is None:
+        return None
+    res = []
+    for rec in out.split("\x1e"):
+        rec = rec.strip("\n")
+        if not rec:
+            continue
+        h, subj, vals = (rec.split("\x1f") + ["", ""])[:3]
+        ids = [v.strip() for v in vals.replace("\n", ",").split(",") if v.strip()]
+        if ids:
+            res.append({"commit": h, "subject": subj, "ids": ids})
+    return res
