@@ -91,7 +91,7 @@ def test_at11_close_needs_typed_proof(wk, repo):
     assert wk("close", i, "--reason", "done", "--proof", "unverified:I tested it").code == 0
     _, d = wk.j("show", i, "-l", "2")
     assert "unverified" in d["text"] and d["state"] == "done"
-    assert f"commit:{sha}" in d["text"]  # resolved to the full hash
+    assert f"commit:{sha}" in wk.j("show", i, "--full")[1]["text"]  # resolved to the full hash (Close when is archived)
     j = new(wk, "Test proof")
     res = repo / "results.xml"
     res.write_text("<ok/>")
