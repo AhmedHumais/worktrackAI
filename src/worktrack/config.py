@@ -27,7 +27,7 @@ DEFAULTS = {
     "budgets": {
         "worklist_lines": 600, "queue_lines": 100, "group_cards": 40, "group_kb": 60, "card_tokens": 1500,
         "summary_lines": 8, "resume_lines": 15, "log_entries": 10, "brief_tokens": 4000,
-        "section_lines": 12, "evidence_entries": 20, "tree_lines": 60,
+        "section_lines": 12, "evidence_entries": 20, "tree_lines": 60, "index_lines": 150,
     },
     "claims": {"lease_hours": 2, "stale_hours": 4},
     "lanes": {"default_wip": 1},

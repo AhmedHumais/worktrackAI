@@ -47,7 +47,9 @@ def test_works_md_ids_only_no_paths(wk):
     i = new(wk, "Listed item")
     w = (wk.store / "WORKLIST.md").read_text()
     line = [ln for ln in w.splitlines() if i in ln][0]
-    assert "/" not in line.split(i, 1)[1] and ".md" not in line
+    assert f"[{i}](groups/inbox.md#L" in line  # the id is a link to its card lines (FORMAT 15.14)
+    plain = re.sub(r"\[([^\]]+)\]\([^)]*\)", r"\1", line)
+    assert "/" not in plain.split(i, 1)[1] and ".md" not in plain
     assert line.startswith("1. ")  # first in the QUEUE section
 
 

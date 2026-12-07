@@ -29,6 +29,7 @@ IDX_COLS = ["id", "start", "end", "rev", "state", "kind", "rank", "hash", "secha
 IDX_VERSION = "2"
 FORMAT = 2  # store format: config.toml [project] format; journal events "v"
 WORKLIST = "WORKLIST.md"
+INDEX = "INDEX.md"
 LEGACY_WORKLIST = "WORKS.md"
 GROUP_RX = re.compile(r"^[a-z0-9][a-z0-9._-]*(/[a-z0-9][a-z0-9._-]*){0,3}$")
 GITIGNORE = "*.lock\n*.lock.*\n*.tmp\n*.idx\n.index/\n"
@@ -278,14 +279,15 @@ class Store:
             tx.release()
 
     def regen_works(self):
-        """Rewrite WORKLIST.md under its own lock (it is derived from the .idx rows of every group)."""
+        """Rewrite WORKLIST.md and INDEX.md under their own lock (both are derived from the .idx rows)."""
         lock = GroupLock(self.root / f"{WORKLIST}.lock", self.writer, self.session)
         lock.acquire()
         try:
-            text = self.render_works()
-            p = self.root / WORKLIST
-            if not p.exists() or p.read_text(encoding="utf-8") != text:
-                atomic_write(p, text, durable=False)
+            rows = self.all_rows()
+            for name, text in ((WORKLIST, self.render_works(rows)), (INDEX, self.render_index(rows))):
+                p = self.root / name
+                if not p.exists() or p.read_text(encoding="utf-8") != text:
+                    atomic_write(p, text, durable=False)
             legacy = self.root / LEGACY_WORKLIST
             if legacy.exists():  # migration from the phase-1 name: the worklist replaces it
                 legacy.unlink()
@@ -325,7 +327,7 @@ class Store:
             items = [r for r in active if r["lane"] == ln]
             out.append(f"### lane {ln or '-'} ({len(items)}/{self.lane_limit(ln)})")
             for r in items:
-                out.append(f"- {ln or '-'} · {r['id']} · {r['title']} · {r['worktree'] or '-'} @ {r['branch'] or '-'}"
+                out.append(f"- {ln or '-'} · {card_link(r)} · {r['title']} · {r['worktree'] or '-'} @ {r['branch'] or '-'}"
                            f" · {r['claim'] or 'unclaimed'} · since {r['since'][5:16]}Z / last {(r['active'] or r['updated'])[5:16]}Z"
                            + (f" · LEASE ENDED {r['lease'][5:16]}Z" if r['lease'] and r['lease'] < iso(_now()) else "")
                            + f" · next: {r['next'] or '(no Resume)'}")
@@ -333,7 +335,7 @@ class Store:
         out.append("## QUEUE")
         queue = sorted((r for r in live if r["state"] in ("open", "regressed")), key=rank_key)
         for n, r in enumerate(queue[:qmax], 1):
-            out.append(f"{n}. {r['id']} · {r['title']} · {r['kind']}" + (" · REGRESSED" if r["state"] == "regressed" else "") + (f" · lane {r['lane']}" if r["lane"] else "")
+            out.append(f"{n}. {card_link(r)} · {r['title']} · {r['kind']}" + (" · REGRESSED" if r["state"] == "regressed" else "") + (f" · lane {r['lane']}" if r["lane"] else "")
                        + (f" · blocked-by {r['blocked-by']}" if r["blocked-by"] else "")
                        + (f" · was in {r['prev-worktree']}" if r.get("prev-worktree") else ""))
         if len(queue) > qmax:
@@ -341,7 +343,7 @@ class Store:
         out.append("")
         out.append("## BLOCKED / PARKED")
         for r in sorted((r for r in live if r["state"] in ("parked", "blocked")), key=rank_key):
-            out.append(f"- {r['id']} · {r['title']} · {r['state']}" + (f" · {r['reason']}" if r["reason"] else "")
+            out.append(f"- {card_link(r)} · {r['title']} · {r['state']}" + (f" · {r['reason']}" if r["reason"] else "")
                        + (f" · blocked-by {r['blocked-by']}" if r["blocked-by"] else "")
                        + (f" · until {r['resurface']}" if r["resurface"] else "") + f" · resume: wk resume {r['id']}")
         out.append("")
@@ -349,8 +351,44 @@ class Store:
         integ = sorted((r for r in live if r["state"] in ("review", "pending-merge")), key=rank_key)
         for n, r in enumerate(integ, 1):
             w = r["waits-on"]
-            out.append(f"{n}. {r['branch'] or '-'} · {r['id']} · {r['title']} · waits-on {w or 'nothing'}"
+            out.append(f"{n}. {r['branch'] or '-'} · {card_link(r)} · {r['title']} · waits-on {w or 'nothing'}"
                        f" · readiness: wk queue")
+        return "\n".join(out).rstrip("\n") + "\n"
+
+    def render_index(self, rows=None):
+        """INDEX.md (FORMAT 15.14): the entry point of a store with no item at hand. Areas, registers,
+        evidence and the pool, each with links to the exact card lines; sorted; bounded by index_lines."""
+        rows = rows if rows is not None else self.all_rows()
+        budget = int(self.cfg["budgets"].get("index_lines", 150))
+        by_group = {}
+        for r in rows.values():
+            by_group.setdefault(r["group"], []).append(r)
+        keys = sorted(self.group_keys())
+        out = [f"# {self.cfg['project']['name']}",
+               "> Map of this work store. Start with: wk context <id> (or wk now). Links point at exact card lines.",
+               "", "## Areas"]
+        for key in (k for k in keys if k.startswith("groups/")):
+            rs = by_group.get(key, [])
+            live = [r for r in rs if r["state"] in LIVE_STATES]
+            active = [r for r in rs if r["state"] == "active"]
+            opened = sorted((r for r in rs if r["state"] in ("open", "regressed")), key=lambda r: (rank_key(r), r["id"]))
+            top = " ".join(card_link(r) for r in opened[:3]) or "-"
+            out.append(f"- [{key[len('groups/'):]}]({key}.md): {len(live)} live, {len(active)} active, "
+                       f"{len(opened)} open; top: {top}")
+        out += ["", "## Registers"]
+        for key in (k for k in keys if k.startswith("registers/")):
+            live = [r for r in by_group.get(key, []) if r["state"] in LIVE_STATES]
+            out.append(f"- [{key[len('registers/'):]}]({key}.md): {len(live)} live")
+        out += ["", "## Evidence"]
+        for key in (k for k in keys if k.startswith("evidence/")):
+            recs = [r for r in by_group.get(key, []) if r["state"] == RECORD_STATE]
+            out.append(f"- [{key[len('evidence/'):]}]({key}.md): {len(recs)} records")
+        out += ["", "## Pool"]
+        opts = sorted((r for r in rows.values() if r["state"] == "option"), key=lambda r: (rank_key(r), r["id"]))
+        top = " ".join(card_link(r) for r in opts[:5]) or "-"
+        out.append(f"- {len(opts)} options; top: {top}")
+        if len(out) > budget:
+            out = out[:budget - 1] + ["… more: wk ls"]
         return "\n".join(out).rstrip("\n") + "\n"
 
     def autocommit(self, op, cids):
@@ -385,6 +423,11 @@ class Store:
 
     def all_ids(self):
         return set(self.all_rows())
+
+
+def card_link(r):
+    """An id as a Markdown link to its card's exact lines, relative to the store root (FORMAT 15.14)."""
+    return f"[{r['id']}]({r['group']}.md#L{r['start']}-L{r['end']})"
 
 
 def rank_key(r):

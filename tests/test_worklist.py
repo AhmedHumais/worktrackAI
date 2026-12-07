@@ -1,14 +1,17 @@
 """The worklist (WORKLIST.md): ACTIVE by lane, QUEUE, BLOCKED / PARKED, INTEGRATION QUEUE; lanes with
 WIP limits; one active item = one git worktree = one branch = one owner."""
 import json
+import re
 
 from conftest import git, new
+
+LINK = re.compile(r"\[([^\]]+)\]\([^)]*\)")  # an id as a card link (FORMAT 15.14) -> the bare id
 
 
 def sections(wk):
     text = (wk.store / "WORKLIST.md").read_text()
     out, cur = {}, None
-    for ln in text.splitlines():
+    for ln in (LINK.sub(r"\1", x) for x in text.splitlines()):
         if ln.startswith("## "):
             cur = ln[3:]
             out[cur] = []
