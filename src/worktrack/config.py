@@ -162,10 +162,14 @@ def load(path):
     return cfg
 
 
-def render(name, prefix, mode="own", profile="both"):
+def render(name, prefix, mode="own", profile="both", autocommit=None, code_root=None):
     items = "[" + ", ".join(f'"{k}"' for k in PROFILES[profile]) + "]"
-    return TEMPLATE.format(name=name, prefix=prefix, mode=mode, items=items,
-                           autocommit="true" if mode == "own" else "false")
+    ac = (mode == "own") if autocommit is None else autocommit
+    text = TEMPLATE.format(name=name, prefix=prefix, mode=mode, items=items, autocommit="true" if ac else "false")
+    if code_root:  # a store outside the code repository (FORMAT 15.15)
+        esc = code_root.replace("\\", "\\\\").replace('"', '\\"')
+        text = text.replace(FORMAT_LINE, FORMAT_LINE + f'\ncode_root = "{esc}"   # the code repository (refs, branches)', 1)
+    return text
 
 
 def section_names(cfg, kind):

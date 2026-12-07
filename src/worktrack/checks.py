@@ -121,6 +121,9 @@ def check(st, t, hours=None):
         pass
     from .commands import branches
     problems += branches.stale_resume(st, rows, _p)
+    if st.cfg.get("mirror"):
+        from .commands import mirror
+        problems += mirror.problems(st)
     return problems
 
 

@@ -165,6 +165,19 @@ Paste this into your project's `AGENTS.md` (or `CLAUDE.md`):
 - On any wk error, run the `fix:` command it prints. Run `wk check` before ending a session.
 ```
 
+## Projects that may not commit, or need one tracker file
+
+- No commits in the code repository: `wk init --store ~/stores/proj` creates the store outside it, with
+  autocommit off (add `--git` and the store directory becomes its own small repository). Nothing is written
+  into the code repository (no `.gitignore` or exclude edit, no commit). The journal stays the audit trail.
+- Find the store with `export WK_STORE=~/stores/proj` (in the shell, or the agent harness environment);
+  `config.toml` keeps `[project] code_root` so refs and branches still resolve.
+- One tracker file kept current: `wk mirror --add notes/IDEAS.md "pool --all"` regenerates that file from a
+  view after every write (views: list, pool, research, now, tree, context, evidence ls).
+- A mirror file starts with a `wk-mirror sha=...` line. If someone edits it by hand, wk will not overwrite
+  it: `wk check` reports `mirror-edited`; see the difference with `wk mirror --show <path>`, copy the edit
+  into wk (`wk note ...`), then `wk mirror --force <path>`.
+
 ## Development
 
 ```sh
