@@ -32,7 +32,7 @@ DEFAULTS = {
     },
     "claims": {"lease_hours": 2, "stale_hours": 4},
     "lanes": {"default_wip": 1},
-    "git": {"mode": "own", "autocommit": True, "integration_target": "main"},
+    "git": {"mode": "own", "autocommit": True, "autopush": False, "integration_target": "main"},
 }
 
 PROFILES = {
@@ -99,6 +99,7 @@ default_wip = 1             # active items per lane; set a lane's own limit with
 [git]
 mode = "{mode}"             # own: .works is its own repository; embedded: tracked by the code repository
 autocommit = {autocommit}
+# autopush = false         # true: push the store branch after each autocommit (never blocks a write)
 integration_target = "main"  # branch that queued items merge into (wk merged)
 """ + V2_TABLES
 

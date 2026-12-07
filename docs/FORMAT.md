@@ -705,3 +705,17 @@ Both keys are optional; a store without them behaves as before.
   (`wk mirror --show <path>`, then `wk mirror --force <path>`). A missing file is created.
   `wk mirror` regenerates all; `--add <path> "<view>"` and `--remove <path>` edit `config.toml` in place
   (comments kept). Mirrors never commit anything.
+
+### 15.19 Autopush, several blockers
+
+- **Autopush.** Optional `[git] autopush = false` (default false; a store without the key behaves as
+  before). When true and an autocommit made a commit, the store branch is pushed to its upstream (or
+  `origin <branch>` when no upstream is set). The push has a 20 s timeout and up to 3 tries with a small
+  backoff; it never blocks or fails the write: on failure one warning line goes to stderr with the fix
+  (`git -C <store> push`). A store without any remote skips the push silently. With autopush off no extra
+  git call is made. `wk check` reports `unpushed` when autopush is on and the store branch is ahead of its
+  upstream (`git rev-list --count @{u}..HEAD`, local only; no network; skipped without an upstream).
+- **Several blockers.** `blocked-by: a,b,c` is shown in `wk ls` and in WORKLIST (QUEUE, BLOCKED / PARKED)
+  as `blocked-by a,b,c (2 live)` (the count of blockers not yet closed). A stored `resurface: after:<first>`
+  stays for compatibility, but an `after:` trigger of an item with `blocked-by` is due only when every
+  blocker is closed (a missing id counts as not closed).

@@ -2,6 +2,7 @@
 import datetime as dt
 import os
 import re
+import subprocess
 
 from . import config, gitinfo, journal
 from .card import FREE_SECTIONS, LIVE_STATES, RECORD_STATE, apply_event
@@ -55,6 +56,21 @@ def stale(st, rows, t, hours=None):
                               f"wk note {cid} \"branch {b} gone: <what happened>\"   (then claim, park or close it)",
                               r.get("group")))
     return out
+
+
+def unpushed(st):
+    """autopush on and the store branch is ahead of its upstream (local only: no network)."""
+    if not st.cfg["git"].get("autopush"):
+        return []
+    try:
+        p = subprocess.run(["git", "rev-list", "--count", "@{u}..HEAD"], cwd=str(st.root), capture_output=True,
+                           text=True, timeout=10)
+        n = int(p.stdout.strip()) if p.returncode == 0 else 0
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return []
+    if n <= 0:
+        return []
+    return [_p("unpushed", None, f"{n} store commit(s) not pushed (autopush is on)", f"git -C {st.root} push")]
 
 
 def check(st, t, hours=None):
@@ -113,6 +129,7 @@ def check(st, t, hours=None):
             problems.append(_p("budget-works", None, f"WORKLIST.md has {n} lines (budget {b['worklist_lines']})",
                                "finish, close or park work before starting more (wk now)"))
     problems += stale(st, rows, t, hours)
+    problems += unpushed(st)
     problems += orphan_worktrees(st, rows)
     try:  # proofs of recent done items must be on the integration target (FORMAT 15.1); never breaks the check
         from .commands.proofs import check_problems
