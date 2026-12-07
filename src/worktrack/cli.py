@@ -886,7 +886,8 @@ def cmd_list(args):
     """The worklist (default view): ACTIVE by lane, QUEUE, BLOCKED / PARKED, INTEGRATION QUEUE."""
     st = Store.discover()
     rows = st.all_rows()
-    text = st.render_works(rows, lane=args.lane)
+    from .commands.context import relink  # card links resolve from the caller's cwd
+    text = relink(st.render_works(rows, lane=args.lane), st.root, os.getcwd())
     live = [r for r in rows.values() if r["state"] in LIVE_STATES and (not args.lane or r["lane"] == args.lane)]
     data = {
         "active": [_item(r) for r in sorted(live, key=rank_key) if r["state"] == "active"],
