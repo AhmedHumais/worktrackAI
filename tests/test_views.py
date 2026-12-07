@@ -128,3 +128,37 @@ def test_research_empty(wk):
     r = wk("research")
     assert r.code == 0
     assert r.out.strip() == "(no hypotheses)"
+
+
+def test_trend_reads_bounded_window_and_small_output_is_unchanged(wk):
+    from worktrack import journal
+    from worktrack.commands import views
+
+    h = hyp(wk, "bounded trend")
+    for c in (10, 20, 30):
+        wk("verdict", h, "inconclusive", "--confidence", str(c), "--why", "old")
+    before = wk.j("research")[1]["items"][0]["trend"]
+    assert before == ["10", "20", "30"]  # small journal: same as a full read
+    # push the old verdicts beyond the scan window with noise in the same writer file
+    path = list(journal.files(wk.store))[-1]
+    noise = [{"op": "noise", "id": "", "ts": "2000-01-01T00:00:00+00:00"}] * (views.TREND_SCAN + 1)
+    journal.append(path, noise)
+    wk("verdict", h, "inconclusive", "--confidence", "40", "--why", "new")
+    code, data = wk.j("research")
+    assert code == 0
+    assert data["items"][0]["trend"] == ["40"]
+
+
+def test_tail_file_matches_read_file_across_blocks(tmp_path):
+    from worktrack import journal
+
+    p = tmp_path / "w.jsonl"
+    evs = [{"n": i, "pad": "x" * (i % 17)} for i in range(50)]
+    journal.append(str(p), evs)
+    with open(p, "a", encoding="utf-8") as f:
+        f.write('{"torn": ')  # a torn last line is ignored
+    full = journal.read_file(p)
+    for block in (1, 7, 64, 65536):
+        for limit in (0, 1, 5, 49, 50, 500):
+            assert journal.tail_file(p, limit, block=block) == full[len(full) - min(limit, len(full)):]
+    assert journal.tail_file(tmp_path / "missing.jsonl", 5) == []
