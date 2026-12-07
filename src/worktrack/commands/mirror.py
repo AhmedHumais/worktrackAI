@@ -84,7 +84,8 @@ def mirror_one(st, key, view, force=False):
     p = _path(st, key)
     if _edited(p) and not force:
         return {"path": key, "view": view, "status": "edited"}
-    new = _compose(view, render_view(st, view))
+    from .context import relink  # card links resolve from the mirror file's own folder
+    new = _compose(view, relink(render_view(st, view), st.root, os.path.dirname(os.path.abspath(p))))
     try:
         same = open(p, encoding="utf-8").read() == new
     except FileNotFoundError:
@@ -101,6 +102,9 @@ def run_all(st, quiet=False, only=None, force=False):
             continue
         try:
             res.append(mirror_one(st, key, view, force))
+            if quiet and res[-1]["status"] == "edited":  # loud: a refused mirror is named on every write
+                sys.stderr.write(f"warning: mirror {key} was edited by hand and is not updated; "
+                                 f"see: wk mirror --show {key}\n")
         except (WkError, OSError) as e:
             res.append({"path": key, "view": view, "status": "error", "msg": getattr(e, "msg", str(e))})
             if quiet:

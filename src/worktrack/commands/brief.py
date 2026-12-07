@@ -16,6 +16,9 @@ TITLE_CHARS = 80
 
 
 def is_governing(r):
+    """A decision, limit or standing rule that still governs: superseded, dropped or duplicate ones do not."""
+    if r.get("state") in ("superseded", "dropped", "duplicate"):
+        return False
     return r.get("kind") in GOV_KINDS or r.get("group", "").startswith(GOV_GROUPS)
 
 
