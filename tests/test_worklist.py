@@ -88,8 +88,8 @@ def test_blocked_by_cannot_be_claimed(wk):
 def test_alloc_order_reassign_journalled(wk):
     a, b, c = new(wk, "A"), new(wk, "B"), new(wk, "C")
     assert wk("alloc", b, "--lane", "beta").code == 0
-    assert wk("order", c, "top").code == 0
-    assert wk("order", a, "--after", b).code == 0
+    assert wk("order", c, "top", "--why", "urgent").code == 0
+    assert wk("order", a, "--after", b, "--why", "follows b").code == 0
     q = [ln.split(" · ")[0].split(". ")[1] for ln in sections(wk)["QUEUE"]]
     assert q == [c, b, a]
     assert "lane beta" in sections(wk)["QUEUE"][1]

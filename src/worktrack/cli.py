@@ -725,7 +725,8 @@ def cmd_order(args):
     def fn(tx, card):
         old = card.fields.get("rank", "")
         card.fields["rank"] = key
-        return tx.put(card, op="order", log=f"queue position {pos + 1} -> {i + 1}", event={"from_rank": old})
+        return tx.put(card, op="order", log=f"queue position {pos + 1} -> {i + 1}: {args.why}",
+                      event={"from_rank": old, "why": args.why})
     c = card_write(st, args.id, "order", fn)
     emit(args, {"id": c.id, "rank": key, "position": i + 1}, f"{c.id} now at queue position {i + 1}")
 
@@ -959,6 +960,7 @@ def build_parser():
     sp.add_argument("where", nargs="?", choices=["up", "down", "top", "bottom"])
     sp.add_argument("--before")
     sp.add_argument("--after")
+    sp.add_argument("--why", required=True, help="the reason for the move (kept in the journal and the log)")
 
     sp = add("submit", cmd_submit, "put the item's branch into the integration queue")
     sp.add_argument("id")
